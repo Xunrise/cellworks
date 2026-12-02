@@ -11,6 +11,7 @@ use cellworks_map::{Declaration, Declares, Floor, Item, ItemKind};
 use tree_sitter::{Language, Node, Parser};
 
 use crate::items;
+use crate::source::ProjectFiles;
 
 /// Files larger than this are left unread: generated code, not code to walk.
 const LARGEST: u64 = 2 * 1024 * 1024;
@@ -19,22 +20,26 @@ const LARGEST: u64 = 2 * 1024 * 1024;
 /// to `root`, keyed by the file. A file this reader does not want — the
 /// wrong extension, too large, or one whose syntax does not parse — has no
 /// entry, left to the plain-text fallback.
-pub(crate) fn read(root: &Path, files: &[PathBuf]) -> BTreeMap<PathBuf, Vec<Item>> {
+pub(crate) fn read(
+    source: &dyn ProjectFiles,
+    root: &Path,
+    files: &[PathBuf],
+) -> BTreeMap<PathBuf, Vec<Item>> {
     let mut imports: BTreeMap<PathBuf, Vec<Import>> = BTreeMap::new();
     let mut read: BTreeMap<PathBuf, Vec<Item>> = files
         .iter()
         .filter_map(|file| {
             let language = grammar_of(file)?;
             let full = root.join(file);
-            if std::fs::metadata(&full).ok()?.len() > LARGEST {
+            if source.len(file)? > LARGEST {
                 return None;
             }
-            let source = std::fs::read_to_string(&full).ok()?;
+            let text = source.read_to_string(file)?;
             let tests_file = file
                 .file_name()
                 .and_then(|name| name.to_str())
                 .is_some_and(|name| name.contains(".test.") || name.contains(".spec."));
-            let (found, imported) = items(&full, &source, language, tests_file)?;
+            let (found, imported) = items(&full, &text, language, tests_file)?;
             imports.insert(file.clone(), imported);
             Some((file.clone(), found))
         })
@@ -585,7 +590,11 @@ mod tests {
         )]);
         let files = vec![PathBuf::from("src/cart.ts")];
 
-        let items = read(tree.path(), &files);
+        let items = read(
+            &crate::source::LocalFiles::new(tree.path()),
+            tree.path(),
+            &files,
+        );
 
         let cart = &items[Path::new("src/cart.ts")];
         assert!(find(cart, "pub_fn").declaration.public);
@@ -600,7 +609,11 @@ mod tests {
         )]);
         let files = vec![PathBuf::from("src/cart.ts")];
 
-        let items = read(tree.path(), &files);
+        let items = read(
+            &crate::source::LocalFiles::new(tree.path()),
+            tree.path(),
+            &files,
+        );
 
         let cart = &items[Path::new("src/cart.ts")];
         let class = find(cart, "Cart");
@@ -623,7 +636,11 @@ mod tests {
         )]);
         let files = vec![PathBuf::from("src/cart.ts")];
 
-        let items = read(tree.path(), &files);
+        let items = read(
+            &crate::source::LocalFiles::new(tree.path()),
+            tree.path(),
+            &files,
+        );
 
         let cart = &items[Path::new("src/cart.ts")];
         assert_eq!(names(cart), ["a", "b"], "the destructuring yields nothing");
@@ -642,7 +659,11 @@ mod tests {
         )]);
         let files = vec![PathBuf::from("src/cart.ts")];
 
-        let items = read(tree.path(), &files);
+        let items = read(
+            &crate::source::LocalFiles::new(tree.path()),
+            tree.path(),
+            &files,
+        );
 
         let cart = &items[Path::new("src/cart.ts")];
         let file = tree.path().join("src/cart.ts");
@@ -658,7 +679,11 @@ mod tests {
         let tree = project(&[("src/cart.test.ts", "import a from 'a';\nfunction f() {}\n")]);
         let files = vec![PathBuf::from("src/cart.test.ts")];
 
-        let items = read(tree.path(), &files);
+        let items = read(
+            &crate::source::LocalFiles::new(tree.path()),
+            tree.path(),
+            &files,
+        );
 
         let cart = &items[Path::new("src/cart.test.ts")];
         assert!(!cart.is_empty());
@@ -674,7 +699,11 @@ mod tests {
             let tree = project(&[(&file, "function App() { return <div>hi</div>; }\n")]);
             let files = vec![PathBuf::from(&file)];
 
-            let items = read(tree.path(), &files);
+            let items = read(
+                &crate::source::LocalFiles::new(tree.path()),
+                tree.path(),
+                &files,
+            );
 
             let app = &items[Path::new(&file)];
             assert_eq!(find(app, "App").kind, ItemKind::Function, "{file}");
@@ -690,7 +719,11 @@ mod tests {
             let tree = project(&[(&file, "const n = <number>value;\n")]);
             let files = vec![PathBuf::from(&file)];
 
-            let items = read(tree.path(), &files);
+            let items = read(
+                &crate::source::LocalFiles::new(tree.path()),
+                tree.path(),
+                &files,
+            );
 
             let cast = &items[Path::new(&file)];
             let n = find(cast, "n");
@@ -709,7 +742,11 @@ mod tests {
         )]);
         let files = vec![PathBuf::from("src/cart.test.ts")];
 
-        let items = read(tree.path(), &files);
+        let items = read(
+            &crate::source::LocalFiles::new(tree.path()),
+            tree.path(),
+            &files,
+        );
 
         let cart = &items[Path::new("src/cart.test.ts")];
         assert_eq!(names(cart), ["runs first", "not yet", "adds %i and %i"]);
@@ -726,7 +763,11 @@ mod tests {
         )]);
         let files = vec![PathBuf::from("src/cart.test.ts")];
 
-        let items = read(tree.path(), &files);
+        let items = read(
+            &crate::source::LocalFiles::new(tree.path()),
+            tree.path(),
+            &files,
+        );
 
         let cart = &items[Path::new("src/cart.test.ts")];
         let found = names(cart);
@@ -746,7 +787,11 @@ mod tests {
         )]);
         let files = vec![PathBuf::from("src/misc.ts")];
 
-        let items = read(tree.path(), &files);
+        let items = read(
+            &crate::source::LocalFiles::new(tree.path()),
+            tree.path(),
+            &files,
+        );
 
         assert!(
             items
@@ -764,7 +809,11 @@ mod tests {
         )]);
         let files = vec![PathBuf::from("src/cart.test.ts")];
 
-        let items = read(tree.path(), &files);
+        let items = read(
+            &crate::source::LocalFiles::new(tree.path()),
+            tree.path(),
+            &files,
+        );
 
         let cart = &items[Path::new("src/cart.test.ts")];
         let found = names(cart);
@@ -787,7 +836,11 @@ mod tests {
         )]);
         let files = vec![PathBuf::from("src/cart.test.ts")];
 
-        let items = read(tree.path(), &files);
+        let items = read(
+            &crate::source::LocalFiles::new(tree.path()),
+            tree.path(),
+            &files,
+        );
 
         let cart = &items[Path::new("src/cart.test.ts")];
         let file = tree.path().join("src/cart.test.ts");
@@ -800,7 +853,11 @@ mod tests {
         let tree = project(&[("src/cart.test.ts", "it('adds a/b', () => {});\n")]);
         let files = vec![PathBuf::from("src/cart.test.ts")];
 
-        let items = read(tree.path(), &files);
+        let items = read(
+            &crate::source::LocalFiles::new(tree.path()),
+            tree.path(),
+            &files,
+        );
 
         let cart = &items[Path::new("src/cart.test.ts")];
         let file = tree.path().join("src/cart.test.ts");
@@ -819,7 +876,11 @@ mod tests {
         let tree = project(&[("src/broken.ts", "function broken(\n  return 1\n")]);
         let files = vec![PathBuf::from("src/broken.ts")];
 
-        let items = read(tree.path(), &files);
+        let items = read(
+            &crate::source::LocalFiles::new(tree.path()),
+            tree.path(),
+            &files,
+        );
 
         assert!(!items.contains_key(Path::new("src/broken.ts")));
     }
@@ -829,7 +890,11 @@ mod tests {
         let tree = project(&[("src/cart.ts", "function f() {\n  const x = 42;\n}\n")]);
         let files = vec![PathBuf::from("src/cart.ts")];
 
-        let items = read(tree.path(), &files);
+        let items = read(
+            &crate::source::LocalFiles::new(tree.path()),
+            tree.path(),
+            &files,
+        );
 
         let cart = &items[Path::new("src/cart.ts")];
         let f = find(cart, "f");
@@ -852,7 +917,11 @@ mod tests {
         ]);
         let files = vec![PathBuf::from("src/a.ts"), PathBuf::from("src/b.ts")];
 
-        let items = read(tree.path(), &files);
+        let items = read(
+            &crate::source::LocalFiles::new(tree.path()),
+            tree.path(),
+            &files,
+        );
 
         let target = tree.path().join("src/b.ts/f");
         let a = &items[Path::new("src/a.ts")];

@@ -28,6 +28,7 @@ mod items;
 mod kinds;
 mod plain;
 mod rust;
+mod source;
 mod typescript;
 
 use std::path::{Path, PathBuf};
@@ -37,6 +38,7 @@ use cellworks_map::{Directories, NodeKind, PrefixRule, ProjectMap};
 
 pub use event::CodeAnalysisEvent;
 pub use git::{GitCli, GitListing, GitUnavailable, LoggedCommit};
+pub use source::{LocalFiles, MemoryFiles, ProjectFiles};
 
 /// Reads the project at `root` and maps it, with what its git history says
 /// changed together, and says what it met on the way.
@@ -54,21 +56,33 @@ pub fn load(
     git: &dyn GitListing,
     ignored: bool,
 ) -> Vec<CodeAnalysisEvent> {
+    load_from(root, name, prefix, &LocalFiles::new(root), git, ignored)
+}
+
+/// [`load`] with the project's files read through `source` rather than from
+/// the disk below `root`; `root` still names the project in the map and its
+/// events. The remote reader passes a [`MemoryFiles`] here.
+pub fn load_from(
+    root: &Path,
+    name: &str,
+    prefix: &'static PrefixRule,
+    source: &dyn ProjectFiles,
+    git: &dyn GitListing,
+    ignored: bool,
+) -> Vec<CodeAnalysisEvent> {
     let project = root.to_path_buf();
     let mut events = Vec::new();
 
-    if let Err(error) = std::fs::read_dir(root) {
+    if let Err(reason) = source.readable() {
         events.push(CodeAnalysisEvent::ProjectFolderSkipped {
             project: project.clone(),
             path: project,
-            reason: error.to_string(),
+            reason,
         });
         return events;
     }
 
-    // A repository exactly when `.git` is there, of either kind: a directory,
-    // or the file a linked worktree has.
-    let is_repository = root.join(".git").symlink_metadata().is_ok();
+    let is_repository = source.is_repository();
     let listed = if is_repository {
         git.visible_files(root)
     } else {
@@ -85,9 +99,9 @@ pub fn load(
                     reason,
                 });
             }
-            let (files, unread) = files::walk(root, false);
+            let (found, unread) = source.walk(false);
             skipped = unread;
-            files
+            found
         }
     };
     let visible: Vec<PathBuf> = visible
@@ -98,7 +112,7 @@ pub fn load(
     // ponytail: a closed folder is still walked in full to count its files;
     // stop counting at the limit if reading `node_modules` is slow.
     let (files, closed) = if ignored {
-        let (all, unread) = files::walk(root, true);
+        let (all, unread) = source.walk(true);
         skipped = unread;
         closed::close(all, &visible.iter().cloned().collect())
     } else {
@@ -112,11 +126,11 @@ pub fn load(
         }
     }));
 
-    let mut items = rust::read(root, &files);
-    items.extend(typescript::read(root, &files));
+    let mut items = rust::read(source, root, &files);
+    items.extend(typescript::read(source, root, &files));
     // A file no parser read stands as one tower of its lines.
     let unread: Vec<&PathBuf> = files.iter().filter(|f| !items.contains_key(*f)).collect();
-    items.extend(plain::read(root, unread));
+    items.extend(plain::read(source, root, unread));
     let kinds = files
         .iter()
         .map(|file| (file.clone(), kinds::kind_of(file)))
@@ -571,6 +585,43 @@ mod tests {
         };
         assert_eq!(committed, Some(1_700_000_000));
         assert!(changed.is_some_and(|seconds| seconds > 0));
+    }
+
+    /// The same tree read from disk and from memory maps the same.
+    #[test]
+    fn a_tree_in_memory_maps_like_the_same_tree_on_disk() {
+        let sources = [
+            ("Cargo.toml", "[package]\nname = \"shop\"\n"),
+            ("src/lib.rs", "pub fn price() -> u32 {\n    1\n}\n"),
+            ("docs/intro.md", "# Shop\n\ntext\n"),
+            ("empty.txt", ""),
+        ];
+        let tree = tempfile::tempdir().expect("a temporary directory");
+        for (file, text) in sources {
+            let path = tree.path().join(file);
+            fs::create_dir_all(path.parent().expect("a parent")).expect("create the folder");
+            fs::write(path, text).expect("write the file");
+        }
+        fs::create_dir(tree.path().join(".git")).expect("create .git");
+        let names: Vec<&str> = sources.iter().map(|(file, _)| *file).collect();
+
+        let on_disk = read(tree.path(), &Recorded::listing(&names));
+        let memory = MemoryFiles::new(
+            sources
+                .iter()
+                .map(|(file, text)| (PathBuf::from(file), text.as_bytes().to_vec())),
+        );
+        let in_memory = load_from(
+            tree.path(),
+            "shop",
+            default_prefix_rule(),
+            &memory,
+            &memory,
+            false,
+        );
+
+        assert_eq!(map_of(&in_memory), map_of(&on_disk));
+        assert!(!map_of(&in_memory).districts.is_empty());
     }
 
     #[test]
