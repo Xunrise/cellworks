@@ -34,8 +34,8 @@ use cellworks_sources::tickets::TicketDesk;
 use cellworks_workspace::ui::LauncherAction;
 use cellworks_workspace::{
     ArrangementKeeper, ArrangementStore, HostProbe, Launcher, Project, ProjectDetails, ProjectId,
-    RecentKeeper, RecentStore, ScanState, Sources, SshProbe, Universe, WorkspaceEvent,
-    start_probes, start_scan,
+    RecentKeeper, RecentStore, RemoteHost, ScanState, Sources, SshProbe, SshRemote, Universe,
+    WorkspaceEvent, start_probes, start_scan,
 };
 
 use crate::opened::{OpenedNotice, OpenedProject, ProjectState, ViewMode};
@@ -154,6 +154,9 @@ pub struct CellworksApp {
     pub(crate) launcher: Launcher,
     /// How a remote host's reachability is decided (STORY-078).
     probe: Arc<dyn HostProbe + Send + Sync>,
+    /// How a remote project is read and its folders browsed: the helper
+    /// over ssh, or a fake in a test.
+    remote: Arc<dyn RemoteHost>,
     /// PROTOTYPE (stakeholder demo): the guided tour, in demo mode only.
     pub(crate) demo: Option<crate::demo::Tour>,
     /// Where the host probes report, once started.
@@ -306,6 +309,7 @@ impl CellworksApp {
                         .map(std::path::Path::to_path_buf),
                 ),
                 probe: crate::demo::probe().unwrap_or_else(|| Arc::new(SshProbe)),
+                remote: Arc::new(SshRemote),
                 probed: None,
                 probing: false,
                 project_details: Vec::new(),
@@ -370,6 +374,7 @@ impl CellworksApp {
                 arrangements: None,
                 launcher: Launcher::new(None),
                 probe: Arc::new(SshProbe),
+                remote: Arc::new(SshRemote),
                 probed: None,
                 probing: false,
                 project_details: Vec::new(),
@@ -441,6 +446,7 @@ impl CellworksApp {
             launcher: Launcher::new(None),
             demo: None,
             probe: Arc::new(SshProbe),
+            remote: Arc::new(SshRemote),
             probed: None,
             probing: false,
             project_details: Vec::new(),
@@ -534,6 +540,12 @@ impl CellworksApp {
             auto_detail: true,
             ..self
         }
+    }
+
+    /// The same app, reading remote projects through `remote` instead of the
+    /// real `ssh`, so a test never runs it.
+    pub fn with_remote(self, remote: Arc<dyn RemoteHost>) -> CellworksApp {
+        CellworksApp { remote, ..self }
     }
 
     /// The same app, with its launcher showing `home` as `~`.
@@ -716,14 +728,7 @@ impl CellworksApp {
             match opened.state() {
                 ProjectState::Mapped(map) => self.navigation.remapped(map),
                 // Nothing left to frame or select: the project, whole.
-                ProjectState::Empty => self.navigation.opened(
-                    opened
-                        .project()
-                        .id
-                        .local_path()
-                        .expect("apply_pending is only reached by a local project")
-                        .to_owned(),
-                ),
+                ProjectState::Empty => self.navigation.opened(root_of(&opened.project().id)),
                 ProjectState::Reading | ProjectState::Failed => {}
             }
         }
@@ -1027,14 +1032,14 @@ impl CellworksApp {
     /// updates the recent list, the launcher, custom arrangements, domain
     /// knowledge and `Navigation`'s own notion of what is open.
     fn open_reading(&mut self, project: Project) {
-        let path = project
-            .id
-            .local_path()
-            .expect("open is only called with a local project")
-            .to_owned();
+        let project_is_local = project.id.local_path().is_some();
+        let path = root_of(&project.id);
         let events = self.read(&project);
-        let knowledge =
-            cellworks_domain_knowledge::start_read(path.clone(), project.contexts.clone());
+        // Domain knowledge of a remote project is not read yet: its docs
+        // stay on the host.
+        let knowledge = project.id.local_path().map(|local| {
+            cellworks_domain_knowledge::start_read(local.to_owned(), project.contexts.clone())
+        });
         // Read off the frame loop, like the code.
         let arranged = self
             .arrangements
@@ -1070,7 +1075,9 @@ impl CellworksApp {
         let mut opened = OpenedProject::reading(project, events)
             .in_mode(mode)
             .starting_with(lens, lanes);
-        opened.know(knowledge);
+        if let Some(knowledge) = knowledge {
+            opened.know(knowledge);
+        }
         if let Some(arranged) = arranged {
             opened.arrange(arranged);
         }
@@ -1086,7 +1093,7 @@ impl CellworksApp {
         self.changed = HashSet::new();
         self.changes = None;
         self.changes_read_at = None;
-        self.changes_for = Some(path);
+        self.changes_for = project_is_local.then_some(path);
     }
 
     /// Switches the open project between the city and the flat view, each
@@ -1142,6 +1149,9 @@ impl CellworksApp {
     /// Starts Claude on the open project's context cells, unless it already
     /// works on them.
     pub fn build_cells(&mut self) {
+        if is_remote(&self.opened) {
+            return;
+        }
         if let Some(root) = self.opened.as_ref().and_then(OpenedProject::root) {
             let root = root.to_path_buf();
             self.cells.start(&root);
@@ -1172,17 +1182,23 @@ impl CellworksApp {
     /// name, or the default when the name is unknown.
     fn read(&self, project: &Project) -> Receiver<CodeAnalysisEvent> {
         let rule = project.district_prefix.as_deref().and_then(prefix_rule);
-        start_load(
-            project
-                .id
-                .local_path()
-                .expect("read is only called with a local project")
-                .to_owned(),
-            project.name.clone(),
-            rule.unwrap_or_else(default_prefix_rule),
-            Arc::clone(&self.git),
-            self.show_ignored,
-        )
+        let prefix = rule.unwrap_or_else(default_prefix_rule);
+        match &project.id {
+            ProjectId::Local(path) => start_load(
+                path.clone(),
+                project.name.clone(),
+                prefix,
+                Arc::clone(&self.git),
+                self.show_ignored,
+            ),
+            ProjectId::Remote { host, path } => crate::remote::start_read(
+                Arc::clone(&self.remote),
+                host.clone(),
+                path.clone(),
+                project.name.clone(),
+                prefix,
+            ),
+        }
     }
 
     /// The universe as it currently stands.
@@ -1787,7 +1803,7 @@ fn draw_app(ui: &mut egui::Ui, app: &mut CellworksApp) {
         && let Some(selection) = app.navigation.selection()
     {
         let selection = selection.to_path_buf();
-        edit(&mut app.editors, map, &selection);
+        edit(&mut app.editors, map, &selection, is_remote(&app.opened));
     }
     let enter = enter && !focusing;
     // Enter on a file already framed opens it in the editor: the first Enter
@@ -1799,9 +1815,21 @@ fn draw_app(ui: &mut egui::Ui, app: &mut CellworksApp) {
         && map.find(selection).map(|found| found.kind) == Some(cellworks_map::Element::Node)
     {
         let selection = selection.to_path_buf();
-        edit(&mut app.editors, map, &selection);
+        edit(&mut app.editors, map, &selection, is_remote(&app.opened));
+    }
+    // A remote project has no folder on this machine for Navigation to enter:
+    // Enter opens the selected one straight from the launcher.
+    let remote_selected = app
+        .launcher
+        .selected_project()
+        .filter(|project| project.id.host().is_some() && app.launcher.can_open(&project.id))
+        .cloned();
+    let remote_opened = enter && app.opened.is_none() && remote_selected.is_some();
+    if remote_opened && let Some(project) = remote_selected {
+        app.open(project);
     }
     if enter
+        && !remote_opened
         && (app.opened.is_some()
             || app
                 .launcher
@@ -1853,8 +1881,10 @@ fn draw_app(ui: &mut egui::Ui, app: &mut CellworksApp) {
     }
     if let Some(opened) = &mut app.opened {
         app.lens_panel.drain();
-        app.lens_panel.watch(opened, now);
-        if app.lens_panel.open {
+        if opened.project().id.local_path().is_some() {
+            app.lens_panel.watch(opened, now);
+        }
+        if app.lens_panel.open && opened.project().id.local_path().is_some() {
             let panel = &mut app.lens_panel;
             egui::Panel::right("lenses")
                 .exact_size(360.0)
@@ -2369,7 +2399,7 @@ fn draw_app(ui: &mut egui::Ui, app: &mut CellworksApp) {
                     }
                     None => app.navigation.frame(map, entered.clone()),
                 }
-                edit(&mut app.editors, map, &entered);
+                edit(&mut app.editors, map, &entered, is_remote(&app.opened));
             }
             if zoom != 1.0
                 && !over_case
@@ -3351,9 +3381,18 @@ fn cells_status(ui: &mut egui::Ui, app: &mut CellworksApp, now: f64) {
 
 /// Opens the file at `path` in the editor: a node's file from its top, or the
 /// file an item stands in at the item's first line. False for a folder, or a
-/// node that is no file on disk.
-fn edit(editors: &mut cellworks_editing::Editors, map: &ProjectMap, path: &Path) -> bool {
+/// node that is no file on disk. Never for a remote project: its files are
+/// on the host, and the app is read-only there.
+fn edit(
+    editors: &mut cellworks_editing::Editors,
+    map: &ProjectMap,
+    path: &Path,
+    remote: bool,
+) -> bool {
     use cellworks_map::Element;
+    if remote {
+        return false;
+    }
     let Some(found) = map.find(path) else {
         return false;
     };
@@ -3560,6 +3599,22 @@ pub fn run() -> eframe::Result {
             Ok(Box::new(app))
         }),
     )
+}
+
+/// The path a project is rooted at in its map: its folder on this machine, or
+/// its folder on its host. A remote path names nothing here, it only keys the
+/// map.
+fn root_of(id: &ProjectId) -> std::path::PathBuf {
+    match id {
+        ProjectId::Local(path) | ProjectId::Remote { path, .. } => path.clone(),
+    }
+}
+
+/// Whether the open project lives on a remote host, where the app only reads.
+fn is_remote(opened: &Option<OpenedProject>) -> bool {
+    opened
+        .as_ref()
+        .is_some_and(|opened| opened.project().id.host().is_some())
 }
 
 #[cfg(test)]

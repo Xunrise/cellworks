@@ -506,18 +506,18 @@ impl Launcher {
         self.pick(order[next].clone());
     }
 
-    /// Whether `id` can be opened at all: only a local project, since remote
-    /// opening is not built this story regardless of the host's state
-    /// (STORY-082 Decision 1).
+    /// Whether `id` can be opened: a local project, or a remote one on a
+    /// connected host.
     pub fn can_open(&self, id: &ProjectId) -> bool {
-        id.local_path().is_some()
+        match id.host() {
+            None => true,
+            Some(host) => self.host_state(host) == HostState::Connected,
+        }
     }
 
     /// The Open button's label for `id` (STORY-082 requirement 8): a local
-    /// project, or a remote one on a connected host, reads "Open · Enter"
-    /// even though a remote project never actually opens (`ui.rs` supplies
-    /// the explaining hover text); any other remote host reads "connect the
-    /// host first".
+    /// project, or a remote one on a connected host, reads "Open · Enter";
+    /// any other remote host reads "connect the host first".
     pub fn open_label(&self, id: &ProjectId) -> &'static str {
         let connected = match id.host() {
             None => true,
@@ -1177,12 +1177,9 @@ mod tests {
         }
     }
 
-    /// STORY-082 Decision 1: remote opening is not built this story, so Open
-    /// stays disabled even on a connected host, though its label reads the
-    /// same as a local project's — `ui.rs` adds its own hover text to
-    /// explain why, which is not this function's job.
+    /// A remote project opens once its host is connected.
     #[test]
-    fn can_open_is_false_for_a_remote_project_even_on_a_connected_host() {
+    fn can_open_is_true_for_a_remote_project_on_a_connected_host() {
         let mut launcher = Launcher::new(None);
         launcher.apply(WorkspaceEvent::ThemeWordsTurnedOff);
         let connected = Project::remote("wsl".to_owned(), PathBuf::from("~/src/factory-evals"));
@@ -1192,7 +1189,7 @@ mod tests {
             connected: true,
         });
 
-        assert!(!launcher.can_open(&connected.id));
+        assert!(launcher.can_open(&connected.id));
         assert_eq!(launcher.open_label(&connected.id), "Open project");
     }
 

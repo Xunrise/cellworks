@@ -327,8 +327,8 @@ pub enum LauncherAction {
     /// The engineer selected this project, by a click or the arrow keys.
     Selected(Project),
     /// The engineer opened this project: double-clicked its name, or pressed
-    /// Enter or "Open" while it was selected. Always a local project — the
-    /// view never emits this for a remote one.
+    /// Enter or "Open" while it was selected. A remote project only on a
+    /// connected host — the view never emits it otherwise.
     Opened(Project),
 }
 
@@ -1555,9 +1555,10 @@ fn project_row(
         );
     }
 
-    // A remote project's row does not open on double-click (requirement 8);
-    // a double-click there still selects it.
-    if entry.double_clicked() && project.id.local_path().is_some() {
+    // A project that cannot be opened (a remote one whose host is not
+    // connected) does not open on double-click; a double-click still selects
+    // it.
+    if entry.double_clicked() && launcher.can_open(&project.id) {
         Some(RowClick::Opened)
     } else if entry.clicked() {
         Some(RowClick::Selected)
@@ -1799,18 +1800,6 @@ fn inspector(
         elapsed,
         reduced,
     );
-    let open = if can_open {
-        open
-    } else if project.id.host().is_some() && label == words.open_label(true) {
-        // Decision 1: remote opening is not built, even on a connected host,
-        // though the label alone reads as if Enter would work — keyed on the
-        // project (a remote one whose label happens to be the connected
-        // one), not on a hardcoded legacy string.
-        open.on_disabled_hover_text("Remote projects open in a later story")
-    } else {
-        open
-    };
-
     sync_control(ui, id.with("sync"), sync, words.sync_button);
 
     open.clicked()

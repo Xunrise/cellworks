@@ -31,7 +31,7 @@ const CONTEXT_CRATES: [&str; 8] = [
 /// Three relationships of the context map are deliberately absent, because the
 /// binary wires them: CodeAnalysis to Workspace, AgentSessions to Workspace and
 /// Sources to Navigation. The equality below is what keeps them absent.
-const GRAPH: [(&str, &str, &[&str]); 9] = [
+const GRAPH: [(&str, &str, &[&str]); 10] = [
     (
         "Cargo.toml",
         "cellworks",
@@ -77,8 +77,17 @@ const GRAPH: [(&str, &str, &[&str]); 9] = [
         "cellworks-sources",
         &["cellworks-map", "cellworks-workspace"],
     ),
-    ("crates/workspace/Cargo.toml", "cellworks-workspace", &[]),
+    ("crates/remote-helper/Cargo.toml", "cellworks-remote", &[]),
+    (
+        "crates/workspace/Cargo.toml",
+        "cellworks-workspace",
+        &["cellworks-remote"],
+    ),
 ];
+
+/// The one crate that is no bounded context: the `cellworks-remote` helper
+/// that runs on a remote host, and the wire formats Cellworks shares with it.
+const HELPER_CRATE: &str = "remote-helper";
 
 fn repository_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -129,9 +138,10 @@ fn the_workspace_has_exactly_the_eight_context_crates() {
         directories,
         CONTEXT_CRATES
             .iter()
+            .chain([&HELPER_CRATE])
             .map(|name| (*name).to_owned())
             .collect(),
-        "crates/ holds exactly one directory per bounded context"
+        "crates/ holds one directory per bounded context, and the remote helper"
     );
 
     for context in CONTEXT_CRATES {
