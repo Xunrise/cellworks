@@ -556,11 +556,49 @@ impl SettingsStore {
     /// Writes `settings` into the file, keeping every other key. A file that
     /// cannot be parsed is refused rather than overwritten.
     pub fn save(&self, settings: &Settings) -> io::Result<()> {
-        let mut table = self
-            .table()
-            .map_err(|reason| io::Error::new(io::ErrorKind::InvalidData, reason))?;
+        let mut table = self.writable_table()?;
         settings.write_into(&mut table);
-        let text = toml::to_string_pretty(&table)
+        self.write(&table)
+    }
+
+    /// Adds `path` to the projects of `host` unless it is listed already,
+    /// keeping every other key. `Ok(true)` when it was added. A file that
+    /// cannot be parsed is refused rather than overwritten.
+    pub fn remember_remote(&self, host: &str, path: &str) -> io::Result<bool> {
+        let mut table = self.writable_table()?;
+        let invalid = || io::Error::new(io::ErrorKind::InvalidData, "`hosts` is not a table");
+        let hosts = table
+            .entry("hosts")
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+            .as_table_mut()
+            .ok_or_else(invalid)?;
+        let entry = hosts
+            .entry(host)
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+            .as_table_mut()
+            .ok_or_else(invalid)?;
+        let projects = entry
+            .entry("projects")
+            .or_insert_with(|| toml::Value::Array(Vec::new()))
+            .as_array_mut()
+            .ok_or_else(invalid)?;
+        if projects.iter().any(|known| known.as_str() == Some(path)) {
+            return Ok(false);
+        }
+        projects.push(toml::Value::String(path.to_owned()));
+        self.write(&table)?;
+        Ok(true)
+    }
+
+    fn writable_table(&self) -> io::Result<toml::Table> {
+        self.table()
+            .map_err(|reason| io::Error::new(io::ErrorKind::InvalidData, reason))
+    }
+
+    /// The one write path: the previous file kept as `.bak` the first time,
+    /// then a temporary file and a rename.
+    fn write(&self, table: &toml::Table) -> io::Result<()> {
+        let text = toml::to_string_pretty(table)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
 
         if let Some(dir) = self.path.parent() {
@@ -661,6 +699,46 @@ mod tests {
         let loaded = store.load();
         assert_eq!(loaded.settings, Settings::default());
         assert!(loaded.problem.is_none());
+    }
+
+    #[test]
+    fn a_remembered_remote_folder_is_added_once_and_the_rest_survives() {
+        let (_dir, store) = store();
+        fs::create_dir_all(store.path().parent().unwrap()).unwrap();
+        let original = "# mine\nfuture = 3\n[hosts.box]\nprojects = [\"/srv\"]\n";
+        fs::write(store.path(), original).unwrap();
+
+        assert!(store.remember_remote("box", "/home/me/a b").unwrap());
+        assert!(!store.remember_remote("box", "/home/me/a b").unwrap());
+        assert!(store.remember_remote("other", "/x").unwrap());
+
+        let table: toml::Table = fs::read_to_string(store.path()).unwrap().parse().unwrap();
+        assert_eq!(table["future"].as_integer(), Some(3));
+        let projects = |host: &str| -> Vec<&str> {
+            table["hosts"][host]["projects"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(toml::Value::as_str)
+                .collect()
+        };
+        assert_eq!(projects("box"), ["/srv", "/home/me/a b"]);
+        assert_eq!(projects("other"), ["/x"]);
+        assert_eq!(
+            fs::read_to_string(with_suffix(store.path(), ".bak")).unwrap(),
+            original
+        );
+    }
+
+    #[test]
+    fn remembering_creates_the_file_and_refuses_a_garbled_one() {
+        let (_dir, store) = store();
+        assert!(store.remember_remote("box", "/srv").unwrap());
+        assert!(store.path().exists());
+
+        fs::write(store.path(), "not [toml").unwrap();
+        assert!(store.remember_remote("box", "/other").is_err());
+        assert_eq!(fs::read_to_string(store.path()).unwrap(), "not [toml");
     }
 
     #[test]

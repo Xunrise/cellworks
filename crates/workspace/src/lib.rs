@@ -20,6 +20,7 @@ mod marks;
 mod project;
 mod recent;
 mod registry;
+mod remote;
 mod settings;
 mod settings_store;
 pub mod ui;
@@ -42,6 +43,7 @@ pub use keychain::{Keychain, MemoryKeychain, SecurityCli};
 pub use launcher::{HostState, Launcher, Location, Pick, ProjectDetails, ProjectKind, Sort};
 pub use project::{Project, ProjectId};
 pub use recent::{RecentKeeper, RecentStore};
+pub use remote::{HELPER, Listing, ListingEntry, RemoteError, RemoteHost, SshRemote};
 pub use settings_store::{
     CockpitSettings, DefaultView, Env, GitHubSettings, JiraSettings, LENSES, Loaded, MapDefaults,
     Settings, SettingsStore, apply_runtime, cases_folder, editor_command, expand_home,

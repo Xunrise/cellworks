@@ -242,7 +242,7 @@ pub(crate) fn read(settings_file: &Path) -> AddedFolders {
 /// shell — so a character this list did not think to name is not evidence it
 /// is safe. Only letters, digits, `.`, `-` (not leading), `_` and `@` (for a
 /// `user@host` form) are let through.
-fn unsafe_host_name(name: &str) -> Option<&'static str> {
+pub(crate) fn unsafe_host_name(name: &str) -> Option<&'static str> {
     if name.is_empty() {
         Some("the host name is empty")
     } else if name.starts_with('-') {
