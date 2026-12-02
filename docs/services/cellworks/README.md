@@ -8,7 +8,7 @@ It runs no server and writes nothing to clusters.
 - **Building block:** all crates in `docs/arc42/05-building-blocks.md` (level 2)
 - **Code lives in:** this repository — `src/` (the binary) and `crates/<name>/`
 - **Tech:** Rust 2024, eframe/egui 0.36 (wgpu), tree-sitter, external tools as child processes
-- **Talks to:** git, Claude Code transcripts, Neovim, Atlassian remote MCP, kubectl, Terraform files
+- **Talks to:** git, Claude Code transcripts, Neovim, Atlassian remote MCP, kubectl, Terraform files, ssh (remote hosts)
 
 ## How to run
 

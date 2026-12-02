@@ -179,13 +179,43 @@ update a source install by running the command again. `scripts/package-app.sh` b
 | Cmd+K | In the launcher: jump to the search field and back |
 | Cmd+, | Settings |
 
+## Remote projects
+
+Cellworks can open a project that lives on another machine you reach over ssh. It is read-only: you get the map, not
+editing or sessions. The files are streamed over ssh into memory, mapped on your Mac and dropped when you close the
+project; nothing is copied to your disk.
+
+1. **Add the host to `~/.ssh/config`.** Cellworks runs `ssh` with `BatchMode=yes`, so the host must log in without a
+   prompt (a key or agent) and it adds no `-i` or user of its own. Put the user, address and key in a `Host` entry and
+   use that name:
+   ```
+   Host devbox
+     HostName 203.0.113.7
+     User me
+     IdentityFile ~/.ssh/devbox_ed25519
+   ```
+2. **Name the host in `settings.toml`** with at least one project, so the launcher shows it and probes it:
+   ```toml
+   [hosts."devbox"]
+   projects = ["/home/me/code/api"]
+   ```
+3. **Browse.** On a connected host, click "browse" on its group heading, press the right arrow on one of its projects,
+   or type `devbox:` in the search. Arrows move, the right arrow enters a folder, the left arrow goes up, Enter opens
+   the folder (or the selected one) and Esc returns to the list. A folder you open is added under its host in
+   `settings.toml`.
+4. **Set up the helper.** Cellworks reads a host through a small program, `cellworks-remote`, in `~/.local/bin`. If it
+   is missing or out of date the browser says so and offers "Set up helper", which copies the one bundled in the app
+   (Linux x86_64 and aarch64) over ssh. The host needs only ssh and git.
+
+Git history and domain documents are not read from remote projects yet.
+
 ## Configuration
 
 Settings (Cmd+,) edits `~/Library/Application Support/Cellworks/settings.toml`: project folders, ticket sources, map
 defaults (view, lens, lanes, ignored files), the editor command, the cases and skills folders, and hourly update checks.
 Changes save as you make them; the first write keeps your original as `settings.toml.bak`, since TOML comments do not
 survive. Keys the window does not own, such as `added_folders`, `[projects."<path>"]` (for example the cells of a
-project) and `[hosts."<name>"]` (remote projects over ssh), are kept as they are.
+project) and `[hosts."<name>"]` (remote projects over ssh; the app adds a folder you open from the folder browser), are kept as they are.
 
 Environment variables override the file, and the settings window shows which field one has taken over:
 

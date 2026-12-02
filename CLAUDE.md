@@ -10,7 +10,7 @@ A native desktop map that makes an engineer's projects, code, AI agent sessions,
 - tree-sitter for code analysis ([ADR-0004](docs/adr/0004-tree-sitter-for-code-analysis.md))
 - git, kubectl, nvim, curl and ssh as child processes ([ADR-0003](docs/adr/0003-external-tools-as-child-processes.md))
 - No async runtime: background work on `std::thread`, results over `std::sync::mpsc`
-- macOS first; the release workflow also builds Linux
+- macOS first; the release workflow builds macOS only, and the Linux helpers for remote hosts are cross-linked into the app bundle
 
 ## How to run things
 
@@ -53,7 +53,7 @@ Detail in `docs/arc42/03-context.md`.
 - Claude Code — sessions started as background sessions with `claude --bg` and followed through their transcripts in
   `~/.claude/projects` and `claude agents --json` ([ADR-0010](docs/adr/0010-claude-code-background-sessions.md))
 - git — status, numstat, branches, worktrees, via the CLI
-- ssh — reachability probe for a remote host (`ssh ... true`)
+- ssh — reachability probe for a remote host (`ssh ... true`), and the `cellworks-remote` helper for reading remote projects
 - Neovim — embedded with `nvim --embed`
 - Atlassian remote MCP — Jira sync over HTTPS, Cellworks as its own OAuth client
 - Cockpit — local ticket tracker, HTTP on 127.0.0.1:4747 through `curl`, else the `cockpit` binary

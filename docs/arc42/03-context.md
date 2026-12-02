@@ -29,7 +29,7 @@ flowchart LR
   CW -->|OAuth + JSON-RPC over HTTPS| AT
   CW -->|read-only get| K8s
   CW -->|read| TF
-  CW -->|reachability probe| SSH
+  CW -->|reachability probe, helper: snapshot, ls, install, version| SSH
 ```
 
 | Neighbour | What Cellworks does with it |
@@ -44,7 +44,7 @@ flowchart LR
 | Atlassian remote MCP | Syncs Jira projects. |
 | Kubernetes API | Reads live workloads, read-only. |
 | Terraform files | Reads infrastructure blocks per environment. |
-| ssh | Probes once per launch whether each configured remote host is reachable. |
+| ssh | Probes once per launch whether each configured remote host is reachable, and runs the `cellworks-remote` helper on a connected host to list its folders and stream a project's files; installs the helper there on request. |
 
 Out of scope: writing to clusters, any network server run by Cellworks.
 
@@ -122,7 +122,10 @@ tools; there is no SLA.
 
 ### ssh
 
-- **Protocol:** the `ssh` CLI, `ssh -o BatchMode=yes -o ConnectTimeout=5 -- <host> true`, run in the background once per launch for each configured host.
-- **Data:** the exit status only; nothing is read from the host.
+- **Protocol:** the `ssh` CLI, always with `-o BatchMode=yes -o ConnectTimeout=5 -- <host>`.
+  - Probe: `true`, run in the background once per launch for each configured host; the exit status is all that is read.
+  - Helper: `.local/bin/cellworks-remote snapshot '<path>'` (the files git shows, as `path\0len\0bytes` frames), `ls '<path>'` (the canonical path and the visible subfolders, git repositories marked) and `--version`. Every path is single-quoted for the remote shell ([ADR-0017](../adr/0017-remote-projects-are-read-through-a-helper.md)).
+  - Install: `uname -sm`, then the bundled static binary on stdin into `.local/bin/cellworks-remote` (written as `.new`, `chmod +x`, `mv`), then `--version`.
+- **Data:** a project's files, held in memory for the read and never written to this machine; folder listings.
 - **Auth:** the user's own ssh config and keys; Cellworks never prompts for or handles credentials.
-- **Quirks:** an unreachable or password-only host reads as offline; a missing `ssh` binary marks all hosts offline.
+- **Quirks:** an unreachable or password-only host reads as offline; a missing `ssh` binary marks all hosts offline. Exit 127 means the helper is not installed, 255 that the host is unreachable (a host that needs a specific key or user needs a `Host` entry in `~/.ssh/config`), 4 that the folder is missing.

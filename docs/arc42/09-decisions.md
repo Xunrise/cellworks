@@ -19,5 +19,6 @@ Index of the architecture decision records in [`docs/adr/`](../adr/README.md).
 - [ADR-0014: A review is posted through gh api](../adr/0014-a-review-is-posted-through-gh-api.md) — Accepted — technology
 - [ADR-0015: settings.toml is written by the app](../adr/0015-settings-toml-is-written-by-the-app.md) — Accepted — structure
 - [ADR-0016: Tickets share one hub (Cockpit) and one work folder](../adr/0016-tickets-share-one-hub-and-one-work-folder.md) — Accepted — structure
+- [ADR-0017: Remote projects are read through a helper binary, nothing is kept locally](../adr/0017-remote-projects-are-read-through-a-helper.md) — Accepted — structure
 
 ADR-0012 is recorded by STORY-022 (#44) and enters the index when that merges.
