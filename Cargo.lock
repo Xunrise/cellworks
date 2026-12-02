@@ -658,6 +658,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "cellworks-remote"
+version = "0.0.0"
+dependencies = [
+ "tempfile",
+]
+
+[[package]]
 name = "cellworks-sources"
 version = "0.0.0"
 dependencies = [
