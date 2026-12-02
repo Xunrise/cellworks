@@ -267,14 +267,22 @@ impl Launcher {
             return;
         }
         self.search = text;
-        if let Some(browse) = &mut self.browse
-            && let Some(selected) = browse.selected()
-            && !browse
+        if let Some(browse) = &mut self.browse {
+            // The selection stays within the rows the filter leaves, and a
+            // filter moves it to the first of them.
+            let first = browse
                 .entries(&self.search)
-                .iter()
-                .any(|entry| entry.name == selected)
-        {
-            browse.select(None);
+                .first()
+                .map(|entry| entry.name.clone());
+            let still_shown = browse.selected().is_some_and(|selected| {
+                browse
+                    .entries(&self.search)
+                    .iter()
+                    .any(|entry| entry.name == selected)
+            });
+            if !self.search.is_empty() || !still_shown {
+                browse.select(if self.search.is_empty() { None } else { first });
+            }
         }
     }
 
@@ -362,7 +370,9 @@ impl Launcher {
         let browse = self.browse.as_ref()?;
         let path = match browse.selected() {
             Some(name) => browse.path_of(name)?,
-            None => browse.listing_path()?.to_path_buf(),
+            // The folder shown, but not while a filter has left nothing.
+            None if self.search.is_empty() => browse.listing_path()?.to_path_buf(),
+            None => return None,
         };
         Some((browse.host().to_owned(), path))
     }

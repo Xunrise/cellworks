@@ -89,14 +89,44 @@ pub trait RemoteHost: Send + Sync {
 
 /// [`RemoteHost`] by running `ssh -o BatchMode=yes -o ConnectTimeout=5 --
 /// <host> <command>` as a child process.
-pub struct SshRemote;
+///
+/// The helper's version is checked before the first list or snapshot on a
+/// host, and the host remembered as checked for the session, so an older or
+/// newer helper is reported rather than used.
+#[derive(Default)]
+pub struct SshRemote {
+    checked: std::sync::Mutex<std::collections::HashSet<String>>,
+}
 
 /// `value` in single quotes for the remote shell.
 fn quoted(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
+/// `Ok` when a helper reporting `found` is the one this app speaks.
+fn check_version(found: u32) -> Result<(), RemoteError> {
+    if found == VERSION {
+        Ok(())
+    } else {
+        Err(RemoteError::HelperOutdated {
+            found,
+            wanted: VERSION,
+        })
+    }
+}
+
 impl SshRemote {
+    /// Checks the helper's version on `host` once per session.
+    fn ensure_version(&self, host: &str) -> Result<(), RemoteError> {
+        let mut checked = self.checked.lock().unwrap_or_else(|e| e.into_inner());
+        if checked.contains(host) {
+            return Ok(());
+        }
+        check_version(self.version(host)?)?;
+        checked.insert(host.to_owned());
+        Ok(())
+    }
+
     /// The child process running `remote_command` on `host`, or `None` for a
     /// host name that is not safe to hand to ssh.
     fn command(host: &str, remote_command: &str) -> Option<Command> {
@@ -176,11 +206,13 @@ fn classify(code: Option<i32>, stderr: &str) -> RemoteError {
 
 impl RemoteHost for SshRemote {
     fn snapshot(&self, host: &str, path: &str) -> Result<Vec<(PathBuf, Vec<u8>)>, RemoteError> {
+        self.ensure_version(host)?;
         let bytes = Self::run(host, &Self::snapshot_command(path), &[])?;
         frames::read(&bytes).map_err(RemoteError::Failed)
     }
 
     fn list(&self, host: &str, path: &str) -> Result<Listing, RemoteError> {
+        self.ensure_version(host)?;
         let bytes = Self::run(host, &Self::list_command(path), &[])?;
         cellworks_remote::listing::parse(&String::from_utf8_lossy(&bytes))
             .map_err(RemoteError::Failed)
@@ -192,6 +224,10 @@ impl RemoteHost for SshRemote {
     }
 
     fn install(&self, host: &str, bytes: &[u8]) -> Result<(), RemoteError> {
+        self.checked
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(host);
         Self::run(host, &Self::install_command(), bytes).map(drop)
     }
 
@@ -237,7 +273,7 @@ mod tests {
         assert!(SshRemote::command("a b", "true").is_none());
         assert!(SshRemote::command("", "true").is_none());
         assert!(matches!(
-            SshRemote.platform("-x"),
+            SshRemote::default().platform("-x"),
             Err(RemoteError::Failed(_))
         ));
     }
@@ -285,6 +321,18 @@ mod tests {
             RemoteError::Failed("boom".to_owned())
         );
         assert_eq!(classify(None, ""), RemoteError::Failed(String::new()));
+    }
+
+    #[test]
+    fn only_the_helper_version_this_app_speaks_is_accepted() {
+        assert_eq!(check_version(VERSION), Ok(()));
+        assert_eq!(
+            check_version(VERSION + 1),
+            Err(RemoteError::HelperOutdated {
+                found: VERSION + 1,
+                wanted: VERSION
+            })
+        );
     }
 
     #[test]

@@ -159,6 +159,9 @@ pub struct CellworksApp {
     remote: Arc<dyn RemoteHost>,
     /// Where the folder browser's ssh threads report, drained every frame.
     browse_io: (Sender<BrowseEvent>, Receiver<BrowseEvent>),
+    /// A folder opened from the browser, kept in the settings once its read
+    /// has mapped it.
+    unkept: Option<(String, std::path::PathBuf)>,
     /// Where the helper binary for a host's platform is found.
     helper_for: Arc<crate::remote::HelperFor>,
     /// PROTOTYPE (stakeholder demo): the guided tour, in demo mode only.
@@ -313,8 +316,9 @@ impl CellworksApp {
                         .map(std::path::Path::to_path_buf),
                 ),
                 probe: crate::demo::probe().unwrap_or_else(|| Arc::new(SshProbe)),
-                remote: Arc::new(SshRemote),
+                remote: Arc::new(SshRemote::default()),
                 browse_io: mpsc::channel(),
+                unkept: None,
                 helper_for: Arc::new(crate::remote::bundled_helper),
                 probed: None,
                 probing: false,
@@ -380,8 +384,9 @@ impl CellworksApp {
                 arrangements: None,
                 launcher: Launcher::new(None),
                 probe: Arc::new(SshProbe),
-                remote: Arc::new(SshRemote),
+                remote: Arc::new(SshRemote::default()),
                 browse_io: mpsc::channel(),
+                unkept: None,
                 helper_for: Arc::new(crate::remote::bundled_helper),
                 probed: None,
                 probing: false,
@@ -454,8 +459,9 @@ impl CellworksApp {
             launcher: Launcher::new(None),
             demo: None,
             probe: Arc::new(SshProbe),
-            remote: Arc::new(SshRemote),
+            remote: Arc::new(SshRemote::default()),
             browse_io: mpsc::channel(),
+            unkept: None,
             helper_for: Arc::new(crate::remote::bundled_helper),
             probed: None,
             probing: false,
@@ -752,8 +758,12 @@ impl CellworksApp {
                 }
             }
         });
+        let mut mapped_remote = None;
         if let Some(opened) = &mut self.opened {
             opened.drain();
+            if matches!(opened.state(), ProjectState::Mapped(_)) {
+                mapped_remote = Some(opened.project().id.clone());
+            }
             // A new map, or the domain knowledge: what a tower is explained
             // from has moved, so the explanation is worked out again.
             if opened.take_learned() {
@@ -765,6 +775,12 @@ impl CellworksApp {
                 ProjectState::Empty => self.navigation.opened(root_of(&opened.project().id)),
                 ProjectState::Reading | ProjectState::Failed => {}
             }
+        }
+        if let Some(ProjectId::Remote { host, path }) = mapped_remote
+            && self.unkept.as_ref() == Some(&(host.clone(), path.clone()))
+        {
+            self.unkept = None;
+            self.keep_remote(&host, &path);
         }
         self.apply_pending_changes();
         if let Some(session) = self.review.as_mut()
@@ -1212,23 +1228,28 @@ impl CellworksApp {
         }
     }
 
-    /// Opens a folder chosen in the folder browser: keeps its canonical path
-    /// under its host in the settings file, rescans so the launcher lists
-    /// it, and opens it read-only. A path that could not be kept is noted
-    /// beside the launcher's list; the folder still opens.
+    /// Opens a folder chosen in the folder browser, read-only. It is kept in
+    /// the settings file only once its read has mapped it; a path that could
+    /// not be kept is noted beside the launcher's list.
     pub(crate) fn open_remote(&mut self, host: String, path: std::path::PathBuf) {
+        self.unkept = Some((host.clone(), path.clone()));
+        self.launcher.leave_browse();
+        self.open(Project::remote(host, path));
+    }
+
+    /// Keeps a browsed folder in the settings file once it has been read,
+    /// and rescans so the launcher lists it.
+    fn keep_remote(&mut self, host: &str, path: &std::path::Path) {
         let kept = self.scan_sources.as_ref().map(|sources| {
             cellworks_workspace::SettingsStore::at(&sources.settings_file)
-                .remember_remote(&host, &path.to_string_lossy())
+                .remember_remote(host, &path.to_string_lossy())
         });
         // The rescan starts a fresh universe, so the failure is noted after.
         self.rescan_projects();
         if let Some(Err(error)) = kept {
             self.universe
-                .folder_not_kept(&host, &path.to_string_lossy(), error.to_string());
+                .folder_not_kept(host, &path.to_string_lossy(), error.to_string());
         }
-        self.launcher.leave_browse();
-        self.open(Project::remote(host, path));
     }
 
     pub(crate) fn rescan_projects(&mut self) {

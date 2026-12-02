@@ -55,6 +55,8 @@ struct FakeRemote {
     /// Canonical folder to its subfolders, each marked when a repository.
     folders: BTreeMap<&'static str, Vec<(&'static str, bool)>>,
     helper_installed: Mutex<bool>,
+    /// What reading a project fails with, while listing folders works.
+    snapshot_error: Option<RemoteError>,
 }
 
 impl FakeRemote {
@@ -78,6 +80,17 @@ impl FakeRemote {
                 ("/home/me/work", vec![("deep", true)]),
             ]),
             helper_installed: Mutex::new(true),
+            snapshot_error: None,
+        })
+    }
+
+    /// A host whose folders list but whose projects cannot be read.
+    fn unreadable() -> Arc<FakeRemote> {
+        Arc::new(FakeRemote {
+            snapshot_error: Some(RemoteError::Failed("permission denied".to_owned())),
+            ..Arc::try_unwrap(FakeRemote::serving())
+                .ok()
+                .expect("a fresh fake")
         })
     }
 
@@ -95,6 +108,7 @@ impl FakeRemote {
             snapshots: Mutex::new(Vec::new()),
             folders: BTreeMap::new(),
             helper_installed: Mutex::new(true),
+            snapshot_error: None,
         })
     }
 }
@@ -105,7 +119,7 @@ impl RemoteHost for FakeRemote {
             .lock()
             .unwrap()
             .push((host.to_owned(), path.to_owned()));
-        match &self.error {
+        match self.error.as_ref().or(self.snapshot_error.as_ref()) {
             Some(error) => Err(error.clone()),
             None => Ok(self.tree.clone()),
         }
@@ -393,6 +407,10 @@ fn an_unreachable_host_shows_why_and_does_not_panic() {
         RemoteError::Unreachable,
         RemoteError::HelperMissing,
         RemoteError::PathMissing,
+        RemoteError::HelperOutdated {
+            found: 2,
+            wanted: 1,
+        },
     ] {
         let fixture = Fixture::new();
         let mut harness = harness(app(&fixture, true, FakeRemote::failing(error.clone())));
@@ -617,4 +635,89 @@ fn a_folder_that_cannot_be_kept_still_opens_and_is_noted() {
         "not [toml",
         "a garbled settings file is never overwritten"
     );
+}
+
+#[test]
+fn a_filter_selects_its_first_match_and_enter_opens_it() {
+    let fixture = Fixture::new();
+    let mut harness = browsing(&fixture, FakeRemote::serving());
+    until(&mut harness, "the home folders", |h| shows(h, "work"));
+
+    for letter in "wor".chars() {
+        harness
+            .input_mut()
+            .events
+            .push(egui::Event::Text(letter.to_string()));
+    }
+    harness.run();
+    harness.key_press(Key::Enter);
+    read(&mut harness);
+
+    assert_eq!(
+        harness.state().opened().unwrap().project().id.to_string(),
+        format!("{HOST}:/home/me/work"),
+        "the one match opens, not the folder shown"
+    );
+}
+
+#[test]
+fn enter_with_a_filter_that_matches_nothing_opens_nothing() {
+    let fixture = Fixture::new();
+    let mut harness = browsing(&fixture, FakeRemote::serving());
+    until(&mut harness, "the home folders", |h| shows(h, "work"));
+
+    for letter in "zzz".chars() {
+        harness
+            .input_mut()
+            .events
+            .push(egui::Event::Text(letter.to_string()));
+    }
+    harness.run();
+    harness.key_press(Key::Enter);
+    harness.run();
+
+    assert!(harness.state().opened().is_none());
+}
+
+#[test]
+fn an_outdated_helper_shows_the_out_of_date_box_with_setup() {
+    let fixture = Fixture::new();
+    let mut harness = browsing(
+        &fixture,
+        FakeRemote::failing(RemoteError::HelperOutdated {
+            found: 2,
+            wanted: 1,
+        }),
+    );
+
+    until(&mut harness, "the out of date box", |h| {
+        shows(h, "▲ HELPER OUT OF DATE ON AZ.WSL")
+    });
+    harness.get_by_label("Set up helper");
+}
+
+#[test]
+fn a_folder_whose_read_fails_is_not_kept() {
+    let fixture = Fixture::new();
+    let mut harness = browsing(&fixture, FakeRemote::unreadable());
+    until(&mut harness, "the home folders", |h| shows(h, "work"));
+
+    harness.key_press(Key::ArrowDown);
+    harness.key_press(Key::ArrowDown);
+    harness.run();
+    harness.key_press(Key::Enter);
+    let started = Instant::now();
+    while harness
+        .state()
+        .opened()
+        .is_none_or(|opened| opened.notices().is_empty())
+    {
+        harness.state_mut().apply_pending();
+        harness.run();
+        assert!(started.elapsed() < Duration::from_secs(5), "no notice");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    harness.state_mut().apply_pending();
+
+    assert_eq!(settings_projects(&fixture), [PROJECT], "nothing was kept");
 }
