@@ -7,6 +7,7 @@
 //! Run headless through `cellworks::draw` and `egui_kittest`, with a fake
 //! [`RemoteHost`] serving an in-memory tree, so no test here runs ssh.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -17,7 +18,8 @@ use cellworks::app::CellworksApp;
 use cellworks::opened::ProjectState;
 use cellworks_code_analysis::{GitListing, GitUnavailable};
 use cellworks_workspace::{
-    HostProbe, Listing, RecentStore, RemoteError, RemoteHost, Sources, Universe, scan,
+    HELPER_VERSION, HostProbe, Listing, ListingEntry, RecentStore, RemoteError, RemoteHost,
+    ScanState, Sources, Universe, scan,
 };
 use egui::Key;
 use egui::accesskit::Role;
@@ -44,11 +46,15 @@ impl HostProbe for FakeProbe {
     }
 }
 
-/// A host serving one project tree from memory, or failing with `error`.
+/// A host serving one project tree and a folder tree from memory, or failing
+/// with `error`. Folder listings need the helper to be installed.
 struct FakeRemote {
     tree: Vec<(PathBuf, Vec<u8>)>,
     error: Option<RemoteError>,
     snapshots: Mutex<Vec<(String, String)>>,
+    /// Canonical folder to its subfolders, each marked when a repository.
+    folders: BTreeMap<&'static str, Vec<(&'static str, bool)>>,
+    helper_installed: Mutex<bool>,
 }
 
 impl FakeRemote {
@@ -67,7 +73,19 @@ impl FakeRemote {
             ],
             error: None,
             snapshots: Mutex::new(Vec::new()),
+            folders: BTreeMap::from([
+                ("/home/me", vec![("my repo", true), ("work", false)]),
+                ("/home/me/work", vec![("deep", true)]),
+            ]),
+            helper_installed: Mutex::new(true),
         })
+    }
+
+    /// [`FakeRemote::serving`] on a host without the helper.
+    fn without_helper() -> Arc<FakeRemote> {
+        let remote = FakeRemote::serving();
+        *remote.helper_installed.lock().unwrap() = false;
+        remote
     }
 
     fn failing(error: RemoteError) -> Arc<FakeRemote> {
@@ -75,6 +93,8 @@ impl FakeRemote {
             tree: Vec::new(),
             error: Some(error),
             snapshots: Mutex::new(Vec::new()),
+            folders: BTreeMap::new(),
+            helper_installed: Mutex::new(true),
         })
     }
 }
@@ -91,20 +111,42 @@ impl RemoteHost for FakeRemote {
         }
     }
 
-    fn list(&self, _: &str, _: &str) -> Result<Listing, RemoteError> {
-        Err(RemoteError::Failed("not used here".to_owned()))
+    fn list(&self, _: &str, path: &str) -> Result<Listing, RemoteError> {
+        if let Some(error) = &self.error {
+            return Err(error.clone());
+        }
+        if !*self.helper_installed.lock().unwrap() {
+            return Err(RemoteError::HelperMissing);
+        }
+        let canonical = if path == "~" { "/home/me" } else { path };
+        let entries = self
+            .folders
+            .get(canonical)
+            .ok_or(RemoteError::PathMissing)?;
+        Ok(Listing {
+            path: PathBuf::from(canonical),
+            entries: entries
+                .iter()
+                .map(|(name, is_repository)| ListingEntry {
+                    name: (*name).to_owned(),
+                    is_repository: *is_repository,
+                })
+                .collect(),
+        })
     }
 
     fn platform(&self, _: &str) -> Result<String, RemoteError> {
-        Err(RemoteError::Failed("not used here".to_owned()))
+        Ok("Linux x86_64".to_owned())
     }
 
-    fn install(&self, _: &str, _: &[u8]) -> Result<(), RemoteError> {
-        Err(RemoteError::Failed("not used here".to_owned()))
+    fn install(&self, _: &str, bytes: &[u8]) -> Result<(), RemoteError> {
+        assert_eq!(bytes, b"helper bytes");
+        *self.helper_installed.lock().unwrap() = true;
+        Ok(())
     }
 
     fn version(&self, _: &str) -> Result<u32, RemoteError> {
-        Err(RemoteError::Failed("not used here".to_owned()))
+        Ok(HELPER_VERSION)
     }
 }
 
@@ -143,6 +185,20 @@ impl Fixture {
         }
     }
 
+    /// Adds `path` to the host's kept projects in the settings file.
+    fn keep(&self, path: &str) {
+        let file = self.home.join("settings.toml");
+        let text = fs::read_to_string(&file).expect("the settings file");
+        fs::write(
+            file,
+            text.replace(
+                &format!("projects = [\"{PROJECT}\"]"),
+                &format!("projects = [\"{PROJECT}\", \"{path}\"]"),
+            ),
+        )
+        .expect("write the settings file");
+    }
+
     /// Every path below `home`, sorted.
     fn files(&self) -> Vec<PathBuf> {
         fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -173,6 +229,12 @@ fn app(fixture: &Fixture, connected: bool, remote: Arc<dyn RemoteHost>) -> Cellw
         .with_git(Arc::new(NoGit))
         .with_probe(Arc::new(FakeProbe(connected)))
         .with_remote(remote)
+        .with_sources(sources)
+        .with_helper_for({
+            let helper = fixture.state.path().join("cellworks-remote");
+            fs::write(&helper, b"helper bytes").expect("write the fixture helper");
+            move |platform| (platform == "Linux x86_64").then(|| helper.clone())
+        })
         .with_home(fixture.home.clone())
         .with_recent(RecentStore::at(fixture.state.path().join("recent")));
     for _ in 0..50 {
@@ -360,4 +422,170 @@ fn an_unreachable_host_shows_why_and_does_not_panic() {
         let shown = labels(&harness).join("\n");
         assert!(shown.contains(&error.to_string()), "{shown}");
     }
+}
+
+// ------------------------------------------------------------ the browser
+
+/// Frames until `done` holds, up to five seconds; the fakes answer at once.
+fn until(
+    harness: &mut Harness<'_, CellworksApp>,
+    what: &str,
+    done: impl Fn(&Harness<'_, CellworksApp>) -> bool,
+) {
+    let started = Instant::now();
+    loop {
+        harness.state_mut().apply_pending();
+        harness.run();
+        if done(harness) {
+            return;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "never saw: {what}: {:?}",
+            labels(harness)
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn shows(harness: &Harness<'_, CellworksApp>, text: &str) -> bool {
+    labels(harness).iter().any(|label| label == text)
+}
+
+/// Clicks into the search box and types `text` letter by letter.
+fn type_search(harness: &mut Harness<'_, CellworksApp>, text: &str) {
+    harness.get_by_role(Role::TextInput).click();
+    harness.run();
+    for letter in text.chars() {
+        harness
+            .input_mut()
+            .events
+            .push(egui::Event::Text(letter.to_string()));
+    }
+    harness.run();
+}
+
+fn browsing(fixture: &Fixture, remote: Arc<FakeRemote>) -> Harness<'static, CellworksApp> {
+    let mut harness = harness(app(fixture, true, remote));
+    type_search(&mut harness, &format!("{HOST}:"));
+    harness
+}
+
+fn settings_projects(fixture: &Fixture) -> Vec<String> {
+    let text = fs::read_to_string(fixture.sources().settings_file).expect("the settings file");
+    let table: toml::Table = text.parse().expect("the settings parse");
+    table["hosts"][HOST]["projects"]
+        .as_array()
+        .expect("the host's projects")
+        .iter()
+        .filter_map(|path| path.as_str().map(str::to_owned))
+        .collect()
+}
+
+#[test]
+fn typing_the_host_and_a_colon_lists_its_home_folders() {
+    let fixture = Fixture::new();
+    let mut harness = browsing(&fixture, FakeRemote::serving());
+
+    until(&mut harness, "the home folders", |h| shows(h, "my repo"));
+
+    assert!(shows(&harness, "work"));
+    assert!(
+        shows(&harness, "2 folders · 1 repo"),
+        "{:?}",
+        labels(&harness)
+    );
+    assert!(
+        !shows(&harness, "remote-proj-xyz"),
+        "the project list gives way to the folders"
+    );
+}
+
+#[test]
+fn right_goes_into_the_selected_folder_and_left_goes_up() {
+    let fixture = Fixture::new();
+    let mut harness = browsing(&fixture, FakeRemote::serving());
+    until(&mut harness, "the home folders", |h| shows(h, "work"));
+
+    harness.key_press(Key::ArrowDown);
+    harness.key_press(Key::ArrowDown);
+    harness.run();
+    harness.key_press(Key::ArrowRight);
+    until(&mut harness, "work's folders", |h| shows(h, "deep"));
+    assert!(!shows(&harness, "my repo"));
+
+    harness.key_press(Key::ArrowLeft);
+    until(&mut harness, "home again", |h| shows(h, "my repo"));
+}
+
+#[test]
+fn enter_opens_the_selected_folder_and_keeps_it_under_its_host() {
+    let fixture = Fixture::new();
+    let mut harness = browsing(&fixture, FakeRemote::serving());
+    until(&mut harness, "the home folders", |h| shows(h, "work"));
+
+    harness.key_press(Key::ArrowDown);
+    harness.key_press(Key::ArrowDown);
+    harness.run();
+    harness.key_press(Key::Enter);
+    read(&mut harness);
+
+    assert!(mapped(&harness));
+    assert_eq!(
+        harness.state().opened().unwrap().project().id.to_string(),
+        format!("{HOST}:/home/me/work")
+    );
+    assert_eq!(settings_projects(&fixture), [PROJECT, "/home/me/work"]);
+    until(&mut harness, "the rescan", |h| {
+        matches!(h.state().universe().scan(), ScanState::Reported(projects)
+            if projects.iter().any(|p| p.id.to_string() == format!("{HOST}:/home/me/work")))
+    });
+}
+
+#[test]
+fn a_kept_folder_shows_as_kept_in_the_browser() {
+    let fixture = Fixture::new();
+    fixture.keep("/home/me/work");
+    let mut harness = browsing(&fixture, FakeRemote::serving());
+    until(&mut harness, "the home folders", |h| shows(h, "work"));
+
+    assert!(shows(&harness, "✓ kept"), "{:?}", labels(&harness));
+}
+
+#[test]
+fn a_missing_helper_offers_setup_and_the_listing_follows_it() {
+    let fixture = Fixture::new();
+    let remote = FakeRemote::without_helper();
+    let mut harness = browsing(&fixture, remote.clone());
+    until(&mut harness, "the helper box", |h| {
+        shows(h, "▲ HELPER NOT ON AZ.WSL")
+    });
+
+    harness.get_by_label("Set up helper").click_accesskit();
+    until(&mut harness, "the listing after setup", |h| {
+        shows(h, "my repo")
+    });
+
+    assert!(*remote.helper_installed.lock().unwrap());
+}
+
+#[test]
+fn escape_returns_to_the_project_list() {
+    let fixture = Fixture::new();
+    let mut harness = browsing(&fixture, FakeRemote::serving());
+    until(&mut harness, "the home folders", |h| shows(h, "work"));
+
+    harness.key_press(Key::Escape);
+    until(&mut harness, "the project list", |h| {
+        shows(h, "remote-proj-xyz")
+    });
+    assert!(!shows(&harness, "my repo"));
+}
+
+#[test]
+fn a_failing_listing_shows_its_error_and_does_not_panic() {
+    let fixture = Fixture::new();
+    let mut harness = browsing(&fixture, FakeRemote::failing(RemoteError::Unreachable));
+    let shown = RemoteError::Unreachable.to_string();
+    until(&mut harness, "the error", |h| shows(h, &shown));
 }

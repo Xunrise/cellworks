@@ -15,6 +15,7 @@ use std::process::{Command, Stdio};
 
 use cellworks_remote::{VERSION, frames};
 
+pub use cellworks_remote::VERSION as HELPER_VERSION;
 pub use cellworks_remote::listing::{Entry as ListingEntry, Listing};
 
 use crate::settings::unsafe_host_name;

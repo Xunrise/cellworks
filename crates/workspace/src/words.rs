@@ -74,7 +74,7 @@ pub(crate) struct Words {
     /// The status bar's mode text.
     pub(crate) status_text: &'static str,
     /// "<n> fortresses"/"<n> projects" — the count word for one project.
-    project_singular: &'static str,
+    pub(crate) project_singular: &'static str,
     /// The same, for more than one.
     project_plural: &'static str,
     /// "<m> nets"/"<m> hosts" — the count word for one host.

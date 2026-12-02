@@ -10,6 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
+use crate::browse::{Browse, BrowseEvent, BrowseRequest};
 use crate::event::WorkspaceEvent;
 use crate::project::{Project, ProjectId};
 use crate::words::{PLAIN, THEMED, Words};
@@ -171,6 +172,10 @@ pub struct Launcher {
     /// The header's settings tab was clicked; read (and cleared) once by the
     /// app, which owns the settings window.
     settings_requested: bool,
+    /// The folder browser, while one is shown in place of the project list.
+    browse: Option<Browse>,
+    /// What the browser asked for and the app has yet to run.
+    browse_requests: std::collections::VecDeque<BrowseRequest>,
 }
 
 impl Launcher {
@@ -191,6 +196,8 @@ impl Launcher {
             focus_request: None,
             words: &THEMED,
             settings_requested: false,
+            browse: None,
+            browse_requests: Default::default(),
         }
     }
 
@@ -246,8 +253,164 @@ impl Launcher {
 
     /// Narrows the main area to `text`, matched case-insensitively against a
     /// project's name or its displayed path (requirement 8).
+    ///
+    /// Typing `<host>:` for a connected host opens the folder browser on
+    /// that host instead, with the search emptied.
     pub fn search(&mut self, text: String) {
+        if self.browse.is_none()
+            && let Some(host) = text.strip_suffix(':')
+            && self.hosts.get(host) == Some(&HostState::Connected)
+        {
+            let host = host.to_owned();
+            self.search.clear();
+            self.enter_browse(&host);
+            return;
+        }
         self.search = text;
+        if let Some(browse) = &mut self.browse
+            && let Some(selected) = browse.selected()
+            && !browse
+                .entries(&self.search)
+                .iter()
+                .any(|entry| entry.name == selected)
+        {
+            browse.select(None);
+        }
+    }
+
+    // ------------------------------------------------------- folder browser
+
+    /// Opens the folder browser on `host`, at its home folder: `false` when
+    /// the host is not connected. The search is emptied, to filter the
+    /// folders from here on, and the host's chip is picked.
+    pub fn enter_browse(&mut self, host: &str) -> bool {
+        if self.hosts.get(host) != Some(&HostState::Connected) {
+            return false;
+        }
+        self.search.clear();
+        self.pick(Pick::Location(Location::Host(host.to_owned())));
+        self.browse = Some(Browse::at(host, "~"));
+        self.browse_requests.push_back(BrowseRequest::List {
+            host: host.to_owned(),
+            path: "~".to_owned(),
+        });
+        true
+    }
+
+    /// Back to the project list.
+    pub fn leave_browse(&mut self) {
+        self.browse = None;
+        self.browse_requests.clear();
+        self.search.clear();
+    }
+
+    /// The folder browser, while it is shown.
+    pub fn browse(&self) -> Option<&Browse> {
+        self.browse.as_ref()
+    }
+
+    /// Moves the browser's selection `by` rows through the folders the search
+    /// leaves.
+    pub fn browse_move(&mut self, by: isize) {
+        if let Some(browse) = &mut self.browse {
+            browse.select_by(&self.search, by);
+        }
+    }
+
+    /// Selects the folder `name` in the browser.
+    pub fn browse_select(&mut self, name: &str) {
+        if let Some(browse) = &mut self.browse {
+            browse.select(Some(name.to_owned()));
+        }
+    }
+
+    fn browse_to(&mut self, path: PathBuf) {
+        if let Some(browse) = &mut self.browse {
+            let path = path.to_string_lossy().into_owned();
+            browse.ask(path.clone());
+            self.search.clear();
+            self.browse_requests.push_back(BrowseRequest::List {
+                host: browse.host().to_owned(),
+                path,
+            });
+        }
+    }
+
+    /// Goes into the selected folder.
+    pub fn browse_enter(&mut self) {
+        if let Some(browse) = &self.browse
+            && let Some(name) = browse.selected()
+            && let Some(path) = browse.path_of(name)
+        {
+            self.browse_to(path);
+        }
+    }
+
+    /// Goes to the folder above the one shown; nothing at the root.
+    pub fn browse_up(&mut self) {
+        if let Some(browse) = &self.browse
+            && let Some(parent) = browse.listing_path().and_then(Path::parent)
+        {
+            let parent = parent.to_path_buf();
+            self.browse_to(parent);
+        }
+    }
+
+    /// What opening from the browser opens: the selected folder, else the
+    /// folder shown. `None` until a listing has come.
+    pub fn browse_target(&self) -> Option<(String, PathBuf)> {
+        let browse = self.browse.as_ref()?;
+        let path = match browse.selected() {
+            Some(name) => browse.path_of(name)?,
+            None => browse.listing_path()?.to_path_buf(),
+        };
+        Some((browse.host().to_owned(), path))
+    }
+
+    /// Whether a project of `host` at `path` is already listed.
+    pub fn is_kept(&self, host: &str, path: &Path) -> bool {
+        self.projects.iter().any(|project| {
+            matches!(&project.id, ProjectId::Remote { host: h, path: p } if h == host && p == path)
+        })
+    }
+
+    /// Asks for the helper to be installed on the browsed host.
+    pub fn browse_setup(&mut self) {
+        if let Some(browse) = &mut self.browse {
+            browse.begin_setup();
+            self.browse_requests.push_back(BrowseRequest::Setup {
+                host: browse.host().to_owned(),
+            });
+        }
+    }
+
+    /// The next request of the browser the app has yet to run.
+    pub fn take_browse_request(&mut self) -> Option<BrowseRequest> {
+        self.browse_requests.pop_front()
+    }
+
+    /// Folds in what a request's thread reported; an answer for a host that
+    /// is no longer browsed is dropped.
+    pub fn apply_browse(&mut self, event: BrowseEvent) {
+        let Some(browse) = &mut self.browse else {
+            return;
+        };
+        match event {
+            BrowseEvent::Listed { host, path, result } if host == browse.host() => {
+                browse.listed(&path, result);
+            }
+            BrowseEvent::Setup { host, step } if host == browse.host() => {
+                if browse.stepped(step) {
+                    let path = browse.path().to_owned();
+                    self.browse_requests
+                        .push_back(BrowseRequest::List { host, path });
+                }
+            }
+            BrowseEvent::SetupFailed { host, reason } if host == browse.host() => {
+                browse.setup_failed(reason);
+            }
+            _ => {}
+        }
     }
 
     /// The text currently searched for.
@@ -423,6 +586,9 @@ impl Launcher {
     /// How many projects the current pick and search leave standing — the
     /// "<k> matches" count (STORY-082 requirement 2).
     pub fn match_count(&self) -> usize {
+        if let Some(browse) = &self.browse {
+            return browse.entries(&self.search).len();
+        }
         self.visible().len()
     }
 
@@ -1178,6 +1344,36 @@ mod tests {
     }
 
     /// A remote project opens once its host is connected.
+    /// Typing `<host>:` for a connected host opens the folder browser on it,
+    /// asks for its home folder and empties the search; for a host that is
+    /// not connected it stays a search.
+    #[test]
+    fn typing_a_connected_host_and_a_colon_browses_it() {
+        let mut launcher = Launcher::new(None);
+        for (host, connected) in [("wsl", true), ("devbox", false)] {
+            launcher.apply(WorkspaceEvent::HostProbed {
+                host: host.to_owned(),
+                connected,
+            });
+        }
+
+        launcher.search("devbox:".to_owned());
+        assert!(launcher.browse().is_none());
+        assert_eq!(launcher.search_text(), "devbox:");
+
+        launcher.search("wsl:".to_owned());
+        assert_eq!(launcher.browse().map(|b| b.host()), Some("wsl"));
+        assert_eq!(launcher.search_text(), "");
+        assert_eq!(
+            launcher.take_browse_request(),
+            Some(BrowseRequest::List {
+                host: "wsl".to_owned(),
+                path: "~".to_owned()
+            })
+        );
+        assert_eq!(launcher.take_browse_request(), None);
+    }
+
     #[test]
     fn can_open_is_true_for_a_remote_project_on_a_connected_host() {
         let mut launcher = Launcher::new(None);

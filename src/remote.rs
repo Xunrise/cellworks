@@ -4,11 +4,11 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, Sender};
 
 use cellworks_code_analysis::{CodeAnalysisEvent, MemoryFiles, load_from};
 use cellworks_map::PrefixRule;
-use cellworks_workspace::RemoteHost;
+use cellworks_workspace::{BrowseEvent, HELPER_VERSION, RemoteHost, SetupStep};
 
 /// Reads the project at `path` on `host` on a thread of its own and reports
 /// through the same events a local read does. A failed snapshot is reported
@@ -41,6 +41,72 @@ pub fn start_read(
         }
     });
     receiver
+}
+
+/// Lists the folders of `path` on `host` on a thread of its own and reports
+/// the answer to `sender`.
+pub fn start_list(
+    remote: Arc<dyn RemoteHost>,
+    host: String,
+    path: String,
+    sender: Sender<BrowseEvent>,
+) {
+    std::thread::spawn(move || {
+        let result = remote.list(&host, &path);
+        // A send that fails is the UI having gone away.
+        let _ = sender.send(BrowseEvent::Listed { host, path, result });
+    });
+}
+
+/// Where the helper binary for a host platform is found: [`bundled_helper`]
+/// in the app, a fixture in a test.
+pub type HelperFor = dyn Fn(&str) -> Option<PathBuf> + Send + Sync;
+
+/// Installs the helper on `host` on a thread of its own: its platform, the
+/// bundled helper for it copied over, the installed version checked. Each
+/// step is reported to `sender` as it is done, and a failure ends the
+/// sequence with its reason.
+pub fn start_setup(
+    remote: Arc<dyn RemoteHost>,
+    helper: Arc<HelperFor>,
+    host: String,
+    sender: Sender<BrowseEvent>,
+) {
+    std::thread::spawn(move || {
+        let step = |step| {
+            let _ = sender.send(BrowseEvent::Setup {
+                host: host.clone(),
+                step,
+            });
+        };
+        let outcome = (|| -> Result<(), String> {
+            let platform = remote.platform(&host).map_err(|error| error.to_string())?;
+            step(SetupStep::Platform(platform.clone()));
+            let path =
+                helper(&platform).ok_or_else(|| format!("no helper is bundled for {platform}"))?;
+            let bytes = std::fs::read(&path)
+                .map_err(|error| format!("the bundled helper cannot be read: {error}"))?;
+            step(SetupStep::Copying {
+                kib: bytes.len().div_ceil(1024),
+            });
+            remote
+                .install(&host, &bytes)
+                .map_err(|error| error.to_string())?;
+            step(SetupStep::Copied);
+            let version = remote.version(&host).map_err(|error| error.to_string())?;
+            if version != HELPER_VERSION {
+                return Err(format!(
+                    "the installed helper reports version {version}, version {} is needed",
+                    HELPER_VERSION
+                ));
+            }
+            step(SetupStep::Verified(version));
+            Ok(())
+        })();
+        if let Err(reason) = outcome {
+            let _ = sender.send(BrowseEvent::SetupFailed { host, reason });
+        }
+    });
 }
 
 /// The Rust target of the helper for a host whose `uname -sm` said

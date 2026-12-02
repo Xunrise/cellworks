@@ -17,7 +17,7 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{self, Receiver, Sender};
 
 use cellworks_agent_sessions::ui::{DrawnSession, SessionsView};
 use cellworks_agent_sessions::{Session, SessionSources};
@@ -33,9 +33,9 @@ use cellworks_sources::pull_requests::forge::{Checkout, Forge};
 use cellworks_sources::tickets::TicketDesk;
 use cellworks_workspace::ui::LauncherAction;
 use cellworks_workspace::{
-    ArrangementKeeper, ArrangementStore, HostProbe, Launcher, Project, ProjectDetails, ProjectId,
-    RecentKeeper, RecentStore, RemoteHost, ScanState, Sources, SshProbe, SshRemote, Universe,
-    WorkspaceEvent, start_probes, start_scan,
+    ArrangementKeeper, ArrangementStore, BrowseEvent, BrowseRequest, HostProbe, Launcher, Project,
+    ProjectDetails, ProjectId, RecentKeeper, RecentStore, RemoteHost, ScanState, Sources, SshProbe,
+    SshRemote, Universe, WorkspaceEvent, start_probes, start_scan,
 };
 
 use crate::opened::{OpenedNotice, OpenedProject, ProjectState, ViewMode};
@@ -157,6 +157,10 @@ pub struct CellworksApp {
     /// How a remote project is read and its folders browsed: the helper
     /// over ssh, or a fake in a test.
     remote: Arc<dyn RemoteHost>,
+    /// Where the folder browser's ssh threads report, drained every frame.
+    browse_io: (Sender<BrowseEvent>, Receiver<BrowseEvent>),
+    /// Where the helper binary for a host's platform is found.
+    helper_for: Arc<crate::remote::HelperFor>,
     /// PROTOTYPE (stakeholder demo): the guided tour, in demo mode only.
     pub(crate) demo: Option<crate::demo::Tour>,
     /// Where the host probes report, once started.
@@ -310,6 +314,8 @@ impl CellworksApp {
                 ),
                 probe: crate::demo::probe().unwrap_or_else(|| Arc::new(SshProbe)),
                 remote: Arc::new(SshRemote),
+                browse_io: mpsc::channel(),
+                helper_for: Arc::new(crate::remote::bundled_helper),
                 probed: None,
                 probing: false,
                 project_details: Vec::new(),
@@ -375,6 +381,8 @@ impl CellworksApp {
                 launcher: Launcher::new(None),
                 probe: Arc::new(SshProbe),
                 remote: Arc::new(SshRemote),
+                browse_io: mpsc::channel(),
+                helper_for: Arc::new(crate::remote::bundled_helper),
                 probed: None,
                 probing: false,
                 project_details: Vec::new(),
@@ -447,6 +455,8 @@ impl CellworksApp {
             demo: None,
             probe: Arc::new(SshProbe),
             remote: Arc::new(SshRemote),
+            browse_io: mpsc::channel(),
+            helper_for: Arc::new(crate::remote::bundled_helper),
             probed: None,
             probing: false,
             project_details: Vec::new(),
@@ -548,6 +558,29 @@ impl CellworksApp {
         CellworksApp { remote, ..self }
     }
 
+    /// The same app, finding the helper binary for a platform through
+    /// `helper_for` instead of the bundled ones, so a test installs a
+    /// fixture.
+    pub fn with_helper_for(
+        self,
+        helper_for: impl Fn(&str) -> Option<std::path::PathBuf> + Send + Sync + 'static,
+    ) -> CellworksApp {
+        CellworksApp {
+            helper_for: Arc::new(helper_for),
+            ..self
+        }
+    }
+
+    /// The same app, rescanning and keeping remembered remote folders in the
+    /// settings file `sources` names; a test seam, as [`CellworksApp::over`]
+    /// scans nothing itself.
+    pub fn with_sources(self, sources: Sources) -> CellworksApp {
+        CellworksApp {
+            scan_sources: Some(sources),
+            ..self
+        }
+    }
+
     /// The same app, with its launcher showing `home` as `~`.
     pub fn with_home(self, home: std::path::PathBuf) -> CellworksApp {
         CellworksApp {
@@ -635,6 +668,7 @@ impl CellworksApp {
     /// sent so far. Never waits.
     pub fn apply_pending(&mut self) {
         self.sessions.drain();
+        self.apply_browse();
         if let Some(it) = &mut self.iterate {
             it.drain();
             // The session walks in: open its pane the first time it shows.
@@ -1158,6 +1192,40 @@ impl CellworksApp {
         }
     }
 
+    /// Runs what the folder browser asked for on threads, and takes what
+    /// they have reported; never waits.
+    fn apply_browse(&mut self) {
+        while let Some(request) = self.launcher.take_browse_request() {
+            let sender = self.browse_io.0.clone();
+            let remote = Arc::clone(&self.remote);
+            match request {
+                BrowseRequest::List { host, path } => {
+                    crate::remote::start_list(remote, host, path, sender);
+                }
+                BrowseRequest::Setup { host } => {
+                    crate::remote::start_setup(remote, Arc::clone(&self.helper_for), host, sender);
+                }
+            }
+        }
+        while let Ok(event) = self.browse_io.1.try_recv() {
+            self.launcher.apply_browse(event);
+        }
+    }
+
+    /// Opens a folder chosen in the folder browser: keeps its canonical path
+    /// under its host in the settings file, rescans so the launcher lists
+    /// it, and opens it read-only.
+    pub(crate) fn open_remote(&mut self, host: String, path: std::path::PathBuf) {
+        if let Some(sources) = &self.scan_sources {
+            // A failed write only loses the keeping: the folder still opens.
+            let _ = cellworks_workspace::SettingsStore::at(&sources.settings_file)
+                .remember_remote(&host, &path.to_string_lossy());
+        }
+        self.rescan_projects();
+        self.launcher.leave_browse();
+        self.open(Project::remote(host, path));
+    }
+
     pub(crate) fn rescan_projects(&mut self) {
         let Some(sources) = self.scan_sources.clone() else {
             return;
@@ -1595,6 +1663,51 @@ fn draw_app(ui: &mut egui::Ui, app: &mut CellworksApp) {
             }
         }
     }
+    // The folder browser, while one is shown, owns the arrows, Enter and Esc.
+    let browsing = launcher_shown && app.launcher.browse().is_some();
+    let mut enter = enter;
+    if browsing {
+        if launcher_rows != 0 {
+            app.launcher.browse_move(launcher_rows);
+        }
+        if columns != 0 && (!in_field || app.launcher.search_text().is_empty()) {
+            if columns > 0 {
+                app.launcher.browse_enter();
+            } else {
+                app.launcher.browse_up();
+            }
+        }
+        if enter {
+            if app
+                .launcher
+                .browse()
+                .is_some_and(|browse| browse.needs_helper())
+            {
+                if !app
+                    .launcher
+                    .browse()
+                    .and_then(|browse| browse.setup())
+                    .is_some_and(|setup| setup.running())
+                {
+                    app.launcher.browse_setup();
+                }
+            } else if let Some((host, path)) = app.launcher.browse_target() {
+                app.open_remote(host, path);
+            }
+        }
+        (launcher_rows, jumped, page, enter) = (0, false, 0, false);
+    } else if launcher_shown
+        && columns > 0
+        && !in_field
+        && let Some(host) = app
+            .launcher
+            .selected()
+            .and_then(ProjectId::host)
+            .map(str::to_owned)
+    {
+        // → on a remote project browses its host.
+        app.launcher.enter_browse(&host);
+    }
     if page != 0 {
         let rows = cellworks_workspace::ui::list_page_rows(ui) as isize;
         app.launcher.move_selection_clamped(page * rows);
@@ -1761,7 +1874,9 @@ fn draw_app(ui: &mut egui::Ui, app: &mut CellworksApp) {
         // egui drops the field's focus on an unmodified Escape itself, which
         // is the whole of leaving CMD: the text stays. Only an Esc pressed in
         // NAV clears it.
-        if !was_in_field {
+        if browsing {
+            app.launcher.leave_browse();
+        } else if !was_in_field {
             app.launcher.clear_search();
         }
     } else if esc && app.sessions.deselect() {
@@ -1934,6 +2049,7 @@ fn draw_app(ui: &mut egui::Ui, app: &mut CellworksApp) {
                     }
                 }
                 Some(LauncherAction::Opened(project)) => app.open(project),
+                Some(LauncherAction::OpenRemote { host, path }) => app.open_remote(host, path),
                 None => {}
             }
         }
