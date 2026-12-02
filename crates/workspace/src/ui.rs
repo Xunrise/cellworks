@@ -2204,6 +2204,11 @@ fn notice_text(words: &Words, notice: &Notice) -> String {
             format!("Could not read the settings file {path}: {reason}")
         }
         NoticeKind::HostSkipped => words.notice(&path.to_string(), reason),
+        NoticeKind::FolderNotKept => {
+            let shown = path.to_string();
+            let (host, folder) = shown.split_once(':').unwrap_or(("the host", &shown));
+            format!("Could not add {folder} to {host} in settings.toml: {reason}")
+        }
     }
 }
 

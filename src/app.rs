@@ -1214,14 +1214,19 @@ impl CellworksApp {
 
     /// Opens a folder chosen in the folder browser: keeps its canonical path
     /// under its host in the settings file, rescans so the launcher lists
-    /// it, and opens it read-only.
+    /// it, and opens it read-only. A path that could not be kept is noted
+    /// beside the launcher's list; the folder still opens.
     pub(crate) fn open_remote(&mut self, host: String, path: std::path::PathBuf) {
-        if let Some(sources) = &self.scan_sources {
-            // A failed write only loses the keeping: the folder still opens.
-            let _ = cellworks_workspace::SettingsStore::at(&sources.settings_file)
-                .remember_remote(&host, &path.to_string_lossy());
-        }
+        let kept = self.scan_sources.as_ref().map(|sources| {
+            cellworks_workspace::SettingsStore::at(&sources.settings_file)
+                .remember_remote(&host, &path.to_string_lossy())
+        });
+        // The rescan starts a fresh universe, so the failure is noted after.
         self.rescan_projects();
+        if let Some(Err(error)) = kept {
+            self.universe
+                .folder_not_kept(&host, &path.to_string_lossy(), error.to_string());
+        }
         self.launcher.leave_browse();
         self.open(Project::remote(host, path));
     }

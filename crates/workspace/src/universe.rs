@@ -33,6 +33,9 @@ pub enum NoticeKind {
     AddedFolderSkipped,
     SettingsUnreadable,
     HostSkipped,
+    /// A folder opened from the folder browser could not be added to the
+    /// settings file; its path is `<host>:<path>`.
+    FolderNotKept,
 }
 
 /// Something the scan could not do, shown beside the universe rather than
@@ -83,6 +86,15 @@ impl Universe {
     /// Everything the scan could not do, in the order it said so.
     pub fn notices(&self) -> &[Notice] {
         &self.notices
+    }
+
+    /// Notes that `path` on `host` could not be kept in the settings file.
+    pub fn folder_not_kept(&mut self, host: &str, path: &str, reason: String) {
+        self.note(
+            NoticeKind::FolderNotKept,
+            PathBuf::from(format!("{host}:{path}")),
+            reason,
+        );
     }
 
     /// Where the projects would come from, when there is anywhere.

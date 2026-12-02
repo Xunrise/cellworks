@@ -589,3 +589,32 @@ fn a_failing_listing_shows_its_error_and_does_not_panic() {
     let shown = RemoteError::Unreachable.to_string();
     until(&mut harness, "the error", |h| shows(h, &shown));
 }
+
+#[test]
+fn a_folder_that_cannot_be_kept_still_opens_and_is_noted() {
+    let fixture = Fixture::new();
+    let mut harness = browsing(&fixture, FakeRemote::serving());
+    until(&mut harness, "the home folders", |h| shows(h, "work"));
+    fs::write(fixture.sources().settings_file, "not [toml").expect("garble the settings");
+
+    harness.key_press(Key::ArrowDown);
+    harness.key_press(Key::ArrowDown);
+    harness.run();
+    harness.key_press(Key::Enter);
+    read(&mut harness);
+
+    assert!(mapped(&harness), "the folder opens anyway");
+    let notices = harness.state().universe().notices();
+    assert!(
+        notices.iter().any(
+            |notice| notice.kind == cellworks_workspace::NoticeKind::FolderNotKept
+                && notice.path == Path::new(&format!("{HOST}:/home/me/work"))
+        ),
+        "{notices:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.sources().settings_file).unwrap(),
+        "not [toml",
+        "a garbled settings file is never overwritten"
+    );
+}
