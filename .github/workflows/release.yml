@@ -22,6 +22,8 @@ jobs:
           version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
           [ "v$version" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME, Cargo.toml $version" >&2; exit 1; }
       - uses: dtolnay/rust-toolchain@stable
+      - name: Linux targets of the remote helper
+        run: rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
       - uses: Swatinem/rust-cache@v2
       - run: scripts/package-app.sh "$GITHUB_REPOSITORY"
       - name: The packaged app reports its version

@@ -42,3 +42,58 @@ pub fn start_read(
     });
     receiver
 }
+
+/// The Rust target of the helper for a host whose `uname -sm` said
+/// `platform`, `None` for a platform no helper is built for.
+pub fn helper_target(platform: &str) -> Option<&'static str> {
+    match platform.split_whitespace().collect::<Vec<_>>()[..] {
+        ["Linux", "x86_64"] => Some("x86_64-unknown-linux-musl"),
+        ["Linux", "aarch64" | "arm64"] => Some("aarch64-unknown-linux-musl"),
+        _ => None,
+    }
+}
+
+/// The helper binary bundled for a host whose `uname -sm` said `platform`:
+/// in the app at `Contents/Resources/remote/<target>/cellworks-remote`, else,
+/// when running from a build, in the repository's `target/<target>/release`.
+/// `None` when no helper is built for the platform or none is found.
+pub fn bundled_helper(platform: &str) -> Option<PathBuf> {
+    let target = helper_target(platform)?;
+    let bundled = std::env::current_exe().ok().and_then(|exe| {
+        Some(
+            exe.parent()?
+                .parent()?
+                .join("Resources/remote")
+                .join(target)
+                .join("cellworks-remote"),
+        )
+    });
+    let built = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join(target)
+        .join("release/cellworks-remote");
+    [bundled, Some(built)]
+        .into_iter()
+        .flatten()
+        .find(|path| path.is_file())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linux_x86_64_and_aarch64_have_a_helper_target_and_nothing_else_does() {
+        assert_eq!(
+            helper_target("Linux x86_64"),
+            Some("x86_64-unknown-linux-musl")
+        );
+        assert_eq!(
+            helper_target("Linux aarch64\n"),
+            Some("aarch64-unknown-linux-musl")
+        );
+        assert_eq!(helper_target("Darwin arm64"), None);
+        assert_eq!(helper_target("Linux riscv64"), None);
+        assert_eq!(bundled_helper("FreeBSD amd64"), None);
+    }
+}

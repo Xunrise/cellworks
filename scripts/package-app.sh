@@ -16,10 +16,24 @@ ZIP="cellworks-app-$VERSION.zip"
 
 cargo build --release --manifest-path "$REPO_ROOT/Cargo.toml"
 
+# The helper Cellworks installs on a remote Linux host: static, std only, so
+# rust-lld links it without a C toolchain.
+export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld
+export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld
+for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
+  cargo build --release -p cellworks-remote --target "$target" \
+    --manifest-path "$REPO_ROOT/Cargo.toml"
+done
+
 rm -rf "${APP:?}" "${DIST:?}/$ZIP" "${DIST:?}/manifest.json"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$REPO_ROOT/target/release/cellworks" "$APP/Contents/MacOS/cellworks"
 cp "$REPO_ROOT/assets/icon/Cellworks.icns" "$APP/Contents/Resources/Cellworks.icns"
+for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
+  mkdir -p "$APP/Contents/Resources/remote/$target"
+  cp "$REPO_ROOT/target/$target/release/cellworks-remote" \
+    "$APP/Contents/Resources/remote/$target/cellworks-remote"
+done
 
 # Apps started from Finder get a bare PATH; Cellworks runs git, claude, gh,
 # kubectl and nvim, so it takes the login shell's PATH first.
