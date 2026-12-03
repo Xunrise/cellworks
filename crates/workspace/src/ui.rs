@@ -17,6 +17,8 @@ use crate::project::{Project, ProjectId};
 use crate::universe::{Notice, NoticeKind, ScanState, Universe};
 use crate::words::Words;
 
+mod browse;
+
 // STORY-083: the Cellworks Netrunner tokens (design requirement 1). Only
 // attention yellow glows; every other state colour stays paired with a glyph
 // or a word, never carrying meaning alone (`state_glyph` already does this
@@ -210,6 +212,9 @@ const HINTS_NAV: &str = "↑ ↓ j k move   Enter open   Tab scope   ⇧Tab sort
 /// The same footer while the search field has focus.
 const HINTS_CMD: &str = "↑ ↓ move   Enter open   Tab scope   ⇧Tab sort   Esc nav";
 
+/// The same footer in the folder browser.
+const HINTS_BROWSE: &str = "↑ ↓ move   → enter   ← up   Enter open   Esc list";
+
 // STORY-083: the launcher's metrics, in points, taken from the approved mock.
 /// The header bar's height.
 const HEADER_HEIGHT: f32 = 48.0;
@@ -327,9 +332,16 @@ pub enum LauncherAction {
     /// The engineer selected this project, by a click or the arrow keys.
     Selected(Project),
     /// The engineer opened this project: double-clicked its name, or pressed
-    /// Enter or "Open" while it was selected. Always a local project — the
-    /// view never emits this for a remote one.
+    /// Enter or "Open" while it was selected. A remote project only on a
+    /// connected host — the view never emits it otherwise.
     Opened(Project),
+    /// The engineer opened a folder from the folder browser: `path` is its
+    /// canonical path on `host`. The app keeps it in the settings, rescans
+    /// and opens it read-only.
+    OpenRemote {
+        host: String,
+        path: std::path::PathBuf,
+    },
 }
 
 /// `text` in the mock's type: `size` points of `family` in `color`, tracked
@@ -568,6 +580,14 @@ pub fn launcher(
     // repaint. While the card, the list or the preview pane (the preview's
     // +180 ms delay is the largest) is still rising, or the CTA is shown and
     // breathing, another frame is due in about 1/30 s.
+    // A browser waiting on its host asks for the next frame itself.
+    if launcher.browse().is_some_and(|browse| {
+        matches!(browse.state(), crate::BrowseState::Reading)
+            || browse.setup().is_some_and(|setup| setup.running())
+    }) {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(50));
+    }
     if !reduced {
         let still_rising = elapsed < 0.18 + RISE_DURATION;
         let cta_breathing = launcher
@@ -689,6 +709,12 @@ fn status_bar(ui: &egui::Ui, rect: egui::Rect, launcher: &Launcher) {
     let searching = search_focused(ui);
     let (mode, text, color) = if searching {
         ("CMD", format!(":{}", launcher.search_text()), INK)
+    } else if let Some(browse) = launcher.browse() {
+        (
+            "NAV",
+            format!("{} › browse {}", words.status_text, browse.host()),
+            DIM_INK,
+        )
     } else {
         ("NAV", words.status_text.to_owned(), DIM_INK)
     };
@@ -714,7 +740,9 @@ fn status_bar(ui: &egui::Ui, rect: egui::Rect, launcher: &Launcher) {
         text_galley,
         &text,
     );
-    let hints: &[(&str, &str)] = if searching {
+    let hints: &[(&str, &str)] = if launcher.browse().is_some() {
+        &[("→", "enter"), ("⏎", "open"), ("Esc", "list")]
+    } else if searching {
         &[("⏎", "open"), ("Esc", "nav"), ("⌘K", "nav")]
     } else {
         &[("j/k", "move"), (":", "search"), ("⏎", "open")]
@@ -821,6 +849,33 @@ fn card(
     );
 
     let mut action = None;
+    if launcher.browse().is_some() {
+        // The folder browser takes the place of the list and its preview.
+        let (offset, opacity) = rise(elapsed, 0.18, reduced);
+        action = ui
+            .scope_builder(egui::UiBuilder::new().max_rect(aside), |ui| {
+                ui.with_visual_transform(
+                    egui::emath::TSTransform::from_translation(egui::vec2(0.0, offset)),
+                    |ui| {
+                        ui.multiply_opacity(opacity);
+                        browse::aside(ui, aside, launcher, elapsed, reduced)
+                    },
+                )
+                .inner
+            })
+            .inner;
+        ui.scope_builder(egui::UiBuilder::new().max_rect(list_rect), |ui| {
+            egui::ScrollArea::vertical()
+                .auto_shrink(false)
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    browse::list(ui, launcher);
+                });
+        });
+        let foot = egui::Rect::from_min_max(egui::pos2(rect.left(), body.bottom()), rect.max);
+        card_footer(ui, foot, true);
+        return action;
+    }
     // The preview pane is drawn before the list, so the list's row is the
     // last of a project's name in tree order, as it was when the preview
     // was a panel of its own. It keeps its width while nothing is selected:
@@ -868,12 +923,12 @@ fn card(
     }
 
     let foot = egui::Rect::from_min_max(egui::pos2(rect.left(), body.bottom()), rect.max);
-    card_footer(ui, foot);
+    card_footer(ui, foot, false);
     action
 }
 
 /// The card's own key-hint footer (STORY-082 requirement 9).
-fn card_footer(ui: &egui::Ui, rect: egui::Rect) {
+fn card_footer(ui: &egui::Ui, rect: egui::Rect, browsing: bool) {
     ui.painter().hline(
         rect.x_range(),
         rect.top() + 0.5,
@@ -888,9 +943,29 @@ fn card_footer(ui: &egui::Ui, rect: egui::Rect) {
     labelled(
         &response,
         egui::WidgetType::Label,
-        if cmd { HINTS_CMD } else { HINTS_NAV },
+        if browsing {
+            HINTS_BROWSE
+        } else if cmd {
+            HINTS_CMD
+        } else {
+            HINTS_NAV
+        },
     );
     let centre_y = rect.center().y;
+    if browsing {
+        let left: &[(&str, &str)] = &[("↑↓", "move"), ("→", "enter"), ("←", "up"), ("⏎", "open")];
+        key_hints(ui, rect.left() + ROW_PADDING, centre_y, left, 18.0);
+        let right: &[(&str, &str)] = &[("Esc", "list")];
+        let width = key_hints_width(ui, right, 18.0);
+        key_hints(
+            ui,
+            rect.right() - ROW_PADDING - width,
+            centre_y,
+            right,
+            18.0,
+        );
+        return;
+    }
     key_hints(
         ui,
         rect.left() + ROW_PADDING,
@@ -985,6 +1060,9 @@ fn search_row(ui: &mut egui::Ui, rect: egui::Rect, launcher: &mut Launcher) {
         _ => shortcut.size().x + 10.0,
     };
 
+    let browse_hint = launcher
+        .browse()
+        .map(|browse| format!("cd {}:{}", browse.host(), browse.path()));
     let font = egui::FontId::new(15.0, mono.clone());
     // The field covers the whole visible well up to the right-hand cap, so a
     // click anywhere in it focuses; the margin keeps the text after the
@@ -1017,7 +1095,7 @@ fn search_row(ui: &mut egui::Ui, rect: egui::Rect, launcher: &mut Launcher) {
             .font(font)
             .text_color(INK)
             .hint_text(
-                egui::RichText::new(words.search_placeholder)
+                egui::RichText::new(browse_hint.as_deref().unwrap_or(words.search_placeholder))
                     .font(egui::FontId::new(15.0, mono))
                     .color(DIM_INK),
             ),
@@ -1236,6 +1314,7 @@ fn state_glyph(ui: &egui::Ui, centre: egui::Pos2, state: HostState) {
 /// (STORY-078's states, kept per STORY-082 requirement 11).
 fn list(ui: &mut egui::Ui, universe: &Universe, launcher: &mut Launcher) -> Option<LauncherAction> {
     let mut action = None;
+    let mut browsing = None;
     let words = launcher.words();
     let selected = launcher.selected().cloned();
     let mut take = |click: Option<RowClick>, project: &Project, launcher: &mut Launcher| match click
@@ -1252,7 +1331,7 @@ fn list(ui: &mut egui::Ui, universe: &Universe, launcher: &mut Launcher) -> Opti
 
     let recent: Vec<Project> = launcher.recent_row().into_iter().cloned().collect();
     if !recent.is_empty() {
-        group_heading_label(ui, words.recent_heading, None);
+        group_heading_label(ui, words.recent_heading, None, None);
         for project in &recent {
             // A recent row reads "recent: <name>", so it is told apart from
             // the same project's row in its group. It never shows the
@@ -1315,7 +1394,10 @@ fn list(ui: &mut egui::Ui, universe: &Universe, launcher: &mut Launcher) -> Opti
                     // words through `group_heading`, since `groups()` itself
                     // is unchanged (design Order of work step 2).
                     let state = host_state(launcher, label);
-                    group_heading_label(ui, &group_heading(launcher, label), state);
+                    let browse = (state == Some(HostState::Connected)).then_some(label.as_str());
+                    if group_heading_label(ui, &group_heading(launcher, label), state, browse) {
+                        browsing = Some(label.clone());
+                    }
                     let mut folder: Option<String> = None;
                     for project in projects {
                         // In dir sort the local group names each folder once,
@@ -1336,6 +1418,9 @@ fn list(ui: &mut egui::Ui, universe: &Universe, launcher: &mut Launcher) -> Opti
         }
     }
 
+    if let Some(host) = browsing {
+        launcher.enter_browse(&host);
+    }
     action
 }
 
@@ -1353,7 +1438,16 @@ fn list_message(ui: &mut egui::Ui, text: &str) {
 /// A group heading: an eyebrow, upper-case and tracked, with a host's state
 /// glyph before it and a rule running to the right edge after it (STORY-083
 /// requirement 4). Its node reads `text` itself.
-fn group_heading_label(ui: &mut egui::Ui, text: &str, state: Option<HostState>) {
+///
+/// With `browse` a connected host's name, the heading ends in a small
+/// "browse →" control that opens the folder browser on it; the result is
+/// whether it was clicked.
+fn group_heading_label(
+    ui: &mut egui::Ui,
+    text: &str,
+    state: Option<HostState>,
+    browse: Option<&str>,
+) -> bool {
     let eyebrow = galley(
         ui,
         styled(&text.to_uppercase(), 11.0, chakra_petch(ui), DIM_INK, 0.16),
@@ -1377,7 +1471,37 @@ fn group_heading_label(ui: &mut egui::Ui, text: &str, state: Option<HostState>) 
         DIM_INK,
     );
     let rule_left = x + width + CHIP_GAP;
-    let rule_right = rect.right() - ROW_PADDING;
+    let mut rule_right = rect.right() - ROW_PADDING;
+    let mut clicked = false;
+    if let Some(host) = browse {
+        let word = galley(ui, styled("BROWSE →", 10.0, chakra_petch(ui), CYAN, 0.14));
+        let control = egui::Rect::from_min_size(
+            egui::pos2(rule_right - word.size().x - 12.0, centre_y - 10.0),
+            egui::vec2(word.size().x + 12.0, 20.0),
+        );
+        let response = ui.interact(
+            control,
+            egui::Id::new(("cellworks-browse-host", host)),
+            egui::Sense::click(),
+        );
+        labelled(
+            &response,
+            egui::WidgetType::Button,
+            &format!("Browse folders on {host}"),
+        );
+        if response.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            ui.painter()
+                .rect_filled(control, 0.0, YELLOW_SOFT.gamma_multiply(0.5));
+        }
+        ui.painter().galley(
+            left_centred(control, control.left() + 6.0, &word),
+            word,
+            CYAN,
+        );
+        rule_right = control.left() - CHIP_GAP;
+        clicked = response.clicked();
+    }
     if rule_left < rule_right {
         ui.painter().hline(
             rule_left..=rule_right,
@@ -1385,6 +1509,7 @@ fn group_heading_label(ui: &mut egui::Ui, text: &str, state: Option<HostState>) 
             egui::Stroke::new(1.0, LINE),
         );
     }
+    clicked
 }
 
 /// A folder subheading inside the local group: the folder's displayed path in
@@ -1555,9 +1680,10 @@ fn project_row(
         );
     }
 
-    // A remote project's row does not open on double-click (requirement 8);
-    // a double-click there still selects it.
-    if entry.double_clicked() && project.id.local_path().is_some() {
+    // A project that cannot be opened (a remote one whose host is not
+    // connected) does not open on double-click; a double-click still selects
+    // it.
+    if entry.double_clicked() && launcher.can_open(&project.id) {
         Some(RowClick::Opened)
     } else if entry.clicked() {
         Some(RowClick::Selected)
@@ -1799,18 +1925,6 @@ fn inspector(
         elapsed,
         reduced,
     );
-    let open = if can_open {
-        open
-    } else if project.id.host().is_some() && label == words.open_label(true) {
-        // Decision 1: remote opening is not built, even on a connected host,
-        // though the label alone reads as if Enter would work — keyed on the
-        // project (a remote one whose label happens to be the connected
-        // one), not on a hardcoded legacy string.
-        open.on_disabled_hover_text("Remote projects open in a later story")
-    } else {
-        open
-    };
-
     sync_control(ui, id.with("sync"), sync, words.sync_button);
 
     open.clicked()
@@ -2090,6 +2204,11 @@ fn notice_text(words: &Words, notice: &Notice) -> String {
             format!("Could not read the settings file {path}: {reason}")
         }
         NoticeKind::HostSkipped => words.notice(&path.to_string(), reason),
+        NoticeKind::FolderNotKept => {
+            let shown = path.to_string();
+            let (host, folder) = shown.split_once(':').unwrap_or(("the host", &shown));
+            format!("Could not add {folder} to {host} in settings.toml: {reason}")
+        }
     }
 }
 

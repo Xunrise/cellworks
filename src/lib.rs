@@ -12,6 +12,7 @@ pub mod iterate;
 pub mod iterate_view;
 pub mod lens_panel;
 pub mod opened;
+pub mod remote;
 pub mod review;
 pub mod settings_view;
 pub mod tools;

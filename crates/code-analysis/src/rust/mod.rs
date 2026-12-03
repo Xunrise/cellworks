@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use cellworks_map::{Declaration, Declares, Floor, Item, ItemKind};
 
 use crate::items;
+use crate::source::ProjectFiles;
 use parse::{Call, FileCode, ParsedItem};
 use resolve::{Index, Module, module_of, package_name};
 
@@ -21,12 +22,16 @@ const LARGEST: u64 = 2 * 1024 * 1024;
 
 /// The items of every Rust file among `files`, relative to `root`, keyed by
 /// the file. A file that cannot be read has no items.
-pub(crate) fn read(root: &Path, files: &[PathBuf]) -> BTreeMap<PathBuf, Vec<Item>> {
+pub(crate) fn read(
+    source: &dyn ProjectFiles,
+    root: &Path,
+    files: &[PathBuf],
+) -> BTreeMap<PathBuf, Vec<Item>> {
     let manifests: BTreeMap<PathBuf, String> = files
         .iter()
         .filter(|file| file.file_name().is_some_and(|name| name == "Cargo.toml"))
         .filter_map(|file| {
-            let name = package_name(&std::fs::read_to_string(root.join(file)).ok()?)?;
+            let name = package_name(&source.read_to_string(file)?)?;
             Some((file.parent()?.to_path_buf(), name))
         })
         .collect();
@@ -39,15 +44,14 @@ pub(crate) fn read(root: &Path, files: &[PathBuf]) -> BTreeMap<PathBuf, Vec<Item
         .iter()
         .filter(|file| file.extension().is_some_and(|ext| ext == "rs"))
         .filter_map(|file| {
-            let full = root.join(file);
-            if std::fs::metadata(&full).ok()?.len() > LARGEST {
+            if source.len(file)? > LARGEST {
                 return None;
             }
-            let source = std::fs::read_to_string(&full).ok()?;
+            let text = source.read_to_string(file)?;
             Some((
                 file.clone(),
                 module_of(file, &manifests),
-                parse::parse(&source),
+                parse::parse(&text),
             ))
         })
         .collect();
@@ -227,7 +231,11 @@ mod tests {
             .map(PathBuf::from)
             .collect();
 
-        let items = read(tree.path(), &files);
+        let items = read(
+            &crate::source::LocalFiles::new(tree.path()),
+            tree.path(),
+            &files,
+        );
 
         assert_eq!(items.len(), 2);
         let pricing = &items[Path::new("src/pricing.rs")];
@@ -263,7 +271,11 @@ mod tests {
             .map(PathBuf::from)
             .collect();
 
-        let items = read(tree.path(), &files);
+        let items = read(
+            &crate::source::LocalFiles::new(tree.path()),
+            tree.path(),
+            &files,
+        );
 
         let uses = &items[Path::new("src/pricing.rs")][0];
         assert_eq!(uses.kind, ItemKind::Uses);
@@ -299,7 +311,11 @@ mod tests {
             .map(PathBuf::from)
             .collect();
 
-        let items = read(tree.path(), &files);
+        let items = read(
+            &crate::source::LocalFiles::new(tree.path()),
+            tree.path(),
+            &files,
+        );
 
         let declared = |file: &str, name: &str| {
             items[Path::new(file)]

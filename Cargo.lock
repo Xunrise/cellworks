@@ -658,6 +658,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "cellworks-remote"
+version = "0.0.0"
+dependencies = [
+ "tempfile",
+]
+
+[[package]]
 name = "cellworks-sources"
 version = "0.0.0"
 dependencies = [
@@ -672,6 +679,7 @@ dependencies = [
 name = "cellworks-workspace"
 version = "0.0.0"
 dependencies = [
+ "cellworks-remote",
  "egui",
  "egui_kittest",
  "tempfile",

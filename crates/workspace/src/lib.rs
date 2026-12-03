@@ -11,6 +11,7 @@
 //! directory.
 
 mod arrangement;
+mod browse;
 mod discovery;
 mod event;
 mod hosts;
@@ -20,6 +21,7 @@ mod marks;
 mod project;
 mod recent;
 mod registry;
+mod remote;
 mod settings;
 mod settings_store;
 pub mod ui;
@@ -36,12 +38,16 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 
 pub use arrangement::{Arrangement, ArrangementKeeper, ArrangementStore};
+pub use browse::{Browse, BrowseEvent, BrowseRequest, BrowseState, Setup, SetupStep};
 pub use event::WorkspaceEvent;
 pub use hosts::{HostProbe, SshProbe, start_probes};
 pub use keychain::{Keychain, MemoryKeychain, SecurityCli};
 pub use launcher::{HostState, Launcher, Location, Pick, ProjectDetails, ProjectKind, Sort};
 pub use project::{Project, ProjectId};
 pub use recent::{RecentKeeper, RecentStore};
+pub use remote::{
+    HELPER, HELPER_VERSION, Listing, ListingEntry, RemoteError, RemoteHost, SshRemote,
+};
 pub use settings_store::{
     CockpitSettings, DefaultView, Env, GitHubSettings, JiraSettings, LENSES, Loaded, MapDefaults,
     Settings, SettingsStore, apply_runtime, cases_folder, editor_command, expand_home,

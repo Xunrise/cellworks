@@ -8,13 +8,13 @@
 //! Cellworks does not parse.
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use cellworks_map::{Declaration, Floor, Item, ItemKind, NodeKind, Token};
 
 use crate::items::{self, column};
 use crate::kinds::kind_of;
+use crate::source::ProjectFiles;
 
 /// Files larger than this are left bare: data or generated text, not
 /// something to read line by line.
@@ -35,12 +35,13 @@ type Row<'a> = (usize, &'a str);
 /// large, is empty, is an image or is not text (not UTF-8, or holding a NUL)
 /// has none and stays a bare block.
 pub(crate) fn read<'a>(
+    source: &dyn ProjectFiles,
     root: &Path,
     files: impl IntoIterator<Item = &'a PathBuf>,
 ) -> BTreeMap<PathBuf, Vec<Item>> {
     files
         .into_iter()
-        .filter_map(|file| Some((file.clone(), items(root, file)?)))
+        .filter_map(|file| Some((file.clone(), items(source, root, file)?)))
         .collect()
 }
 
@@ -64,17 +65,16 @@ impl<'a> Part<'a> {
     }
 }
 
-fn items(root: &Path, file: &Path) -> Option<Vec<Item>> {
+fn items(source: &dyn ProjectFiles, root: &Path, file: &Path) -> Option<Vec<Item>> {
     let kind = kind_of(file);
     if kind == NodeKind::Image {
         return None;
     }
     let path = root.join(file);
-    let metadata = fs::metadata(&path).ok()?;
-    if !metadata.is_file() || metadata.len() > LARGEST {
+    if source.len(file)? > LARGEST {
         return None;
     }
-    let text = fs::read_to_string(&path).ok()?;
+    let text = source.read_to_string(file)?;
     if text.contains('\0') {
         return None;
     }
@@ -344,6 +344,8 @@ fn floor(row: usize, line: &str, sealed: bool) -> Floor {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     fn written(files: &[(&str, &[u8])]) -> (tempfile::TempDir, Vec<PathBuf>) {
@@ -360,7 +362,11 @@ mod tests {
     fn a_text_file_is_one_tower_with_a_floor_per_line() {
         let (root, files) = written(&[("app.ts", b"const a = 1;\n\tlet b = a;\n")]);
 
-        let read = read(root.path(), &files);
+        let read = read(
+            &crate::source::LocalFiles::new(root.path()),
+            root.path(),
+            &files,
+        );
 
         let items = &read[Path::new("app.ts")];
         assert_eq!(items.len(), 1);
@@ -384,7 +390,11 @@ mod tests {
         let text = "line\n".repeat(TALLEST + 100);
         let (root, files) = written(&[("long.txt", text.as_bytes())]);
 
-        let read = read(root.path(), &files);
+        let read = read(
+            &crate::source::LocalFiles::new(root.path()),
+            root.path(),
+            &files,
+        );
 
         assert_eq!(read[Path::new("long.txt")][0].floors.len(), TALLEST);
     }
@@ -399,7 +409,11 @@ mod tests {
             ("empty.txt", b""),
         ]);
 
-        let read = read(root.path(), &files);
+        let read = read(
+            &crate::source::LocalFiles::new(root.path()),
+            root.path(),
+            &files,
+        );
 
         assert!(read.is_empty(), "{:?}", read.keys().collect::<Vec<_>>());
     }
@@ -408,7 +422,11 @@ mod tests {
     /// the lines it holds and the name of the item it is part of.
     fn parts(name: &str, text: &str) -> Vec<(String, Vec<usize>, Option<String>)> {
         let (root, files) = written(&[(name, text.as_bytes())]);
-        let read = read(root.path(), &files);
+        let read = read(
+            &crate::source::LocalFiles::new(root.path()),
+            root.path(),
+            &files,
+        );
         let items = &read[Path::new(name)];
         let file = root.path().join(name);
         items
@@ -433,7 +451,11 @@ mod tests {
         let text = "[badge]\n# Shop\nintro\n```sh\n# not a heading\n```\n## Usage\nrun\n#hashtag\n## Licence\n";
         let (root, files) = written(&[("README.md", text.as_bytes())]);
 
-        let read = read(root.path(), &files);
+        let read = read(
+            &crate::source::LocalFiles::new(root.path()),
+            root.path(),
+            &files,
+        );
 
         let items = &read[Path::new("README.md")];
         assert!(items.iter().all(|item| item.kind == ItemKind::Section));
@@ -540,7 +562,11 @@ mod tests {
             (".env.example", b"API_KEY=\n"),
         ]);
 
-        let read = read(root.path(), &files);
+        let read = read(
+            &crate::source::LocalFiles::new(root.path()),
+            root.path(),
+            &files,
+        );
 
         for file in [".env", ".env.example"] {
             let items = &read[Path::new(file)];
@@ -558,7 +584,11 @@ mod tests {
         let text = "# a/b\n# Notes\n# Notes\n";
         let (root, files) = written(&[("doc.md", text.as_bytes())]);
 
-        let read = read(root.path(), &files);
+        let read = read(
+            &crate::source::LocalFiles::new(root.path()),
+            root.path(),
+            &files,
+        );
 
         let file = root.path().join("doc.md");
         let paths: Vec<PathBuf> = read[Path::new("doc.md")]
@@ -579,6 +609,13 @@ mod tests {
     fn an_image_has_no_lines_to_read() {
         let (root, files) = written(&[("icon.svg", b"<svg></svg>\n")]);
 
-        assert!(read(root.path(), &files).is_empty());
+        assert!(
+            read(
+                &crate::source::LocalFiles::new(root.path()),
+                root.path(),
+                &files
+            )
+            .is_empty()
+        );
     }
 }

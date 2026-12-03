@@ -486,23 +486,23 @@ fn git_reads_each_listed_local_project_once() {
     }
 }
 
-/// Enter on a remote project opens nothing
+/// Enter on a remote project whose host is not connected opens nothing
+/// (a connected host's projects open: tests/remote_projects.rs)
 #[test]
 fn enter_on_a_remote_project_opens_nothing() {
     let fixture = Fixture::new();
     fixture.settings(&[("az.wsl", &["~/work/api"])]);
-    let mut harness = harness_over(app(&fixture, &[("az.wsl", true)]));
+    let mut harness = harness_over(app(&fixture, &[("az.wsl", false)]));
 
     harness.get_by_label("api").click_accesskit();
     harness.run();
 
     assert!(
         harness
-            .get_by_label("Open project")
+            .get_by_label("Connect the host first")
             .accesskit_node()
             .is_disabled(),
-        "Open is disabled for a remote project on a connected host, with a \
-         disabled-hover explaining why"
+        "Open is disabled for a remote project on a host that is not connected"
     );
 
     harness.key_press(Key::Enter);
@@ -510,7 +510,7 @@ fn enter_on_a_remote_project_opens_nothing() {
 
     assert!(
         harness.state().opened().is_none(),
-        "Enter on a remote selection opens nothing"
+        "Enter on an unconnected remote selection opens nothing"
     );
 }
 

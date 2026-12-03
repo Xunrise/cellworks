@@ -19,7 +19,7 @@ Source refs are line numbers of [the prototype findings](../../../discovery/2026
 
 ## Business decisions
 
-- Remote hosts and their projects come from the hand-edited settings file (`[hosts."<name>"] projects = [...]`); Cellworks never writes it.
+- Remote hosts and their projects come from the settings file (`[hosts."<name>"] projects = [...]`), by hand or from the folder browser: a folder opened there is added under its host.
 - A host's state (connected or offline) comes from a background ssh reachability probe, run once per launch.
 - Recently opened projects (at most five) are kept in a `recent` file beside the settings file.
-- A remote project is never read, opened or arranged as a local folder.
+- A remote project on a connected host opens read-only: its files are read over ssh through the `cellworks-remote` helper into memory and nothing is kept locally. It is never treated as a local folder, so it cannot be edited, given sessions or arranged by file.
